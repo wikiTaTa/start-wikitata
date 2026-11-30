@@ -63,9 +63,10 @@ function Invoke-Native([scriptblock]$Cmd) {
 }
 function WtSvcUpsert([string]$svc, $port, [string]$path, [string]$status, [string]$detail) {
   if (-not $WT_JWT -or -not $WT_SB_ANON_KEY) { LogLocal "db:$svc" 'skipped' 'no_jwt'; return }
-  $body = @{ service = $svc; port = $port; local_path = $path; status = $status; created_by = $WT_USERNAME; config = @{ detail = $detail; platform = 'windows' } } | ConvertTo-Json -Compress
+  # service_slug is the tenant plane's key (`service` is generated from it); device_id lets a re-run update its own row.
+  $body = @{ service_slug = $svc; device_id = $(if ($DeviceId) { $DeviceId } else { $null }); port = $port; local_path = $path; status = $status; created_by = $WT_USERNAME; config = @{ detail = $detail; platform = 'windows' } } | ConvertTo-Json -Compress
   try {
-    Invoke-RestMethod -Method Post -Uri "$WT_SB_URL/rest/v1/user_service_configs" -TimeoutSec 10 `
+    Invoke-RestMethod -Method Post -Uri "$WT_SB_URL/rest/v1/user_service_configs?on_conflict=user_id,device_id,service_slug" -TimeoutSec 10 `
       -Headers @{ apikey = $WT_SB_ANON_KEY; Authorization = "Bearer $WT_JWT"; Prefer = 'resolution=merge-duplicates'; 'Content-Profile' = 'wikitata' } `
       -ContentType 'application/json; charset=utf-8' -Body $body | Out-Null
     LogLocal "db:$svc" 'ok' $detail

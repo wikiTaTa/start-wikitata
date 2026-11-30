@@ -95,10 +95,13 @@ wt_svc_upsert() {
     log_local "db:$svc" "skipped" "no_jwt"; return 0
   }
   local payload
-  payload=$(printf '{"service":"%s","port":%s,"local_path":"%s","status":"%s","created_by":"%s","config":{"detail":"%s","platform":"%s"}}' \
-    "$svc" "$port" "$path" "$status" "$WT_USERNAME" "$detail" "$PLATFORM")
+  # The tenant plane's key column is service_slug (`service` is generated from it, and writing it is refused);
+  # device_id makes a re-run update its own row (unique user_id + device_id + service_slug).
+  local dev="null"; [ -n "$WT_DEVICE_ID" ] && dev="\"$WT_DEVICE_ID\""
+  payload=$(printf '{"service_slug":"%s","device_id":%s,"port":%s,"local_path":"%s","status":"%s","created_by":"%s","config":{"detail":"%s","platform":"%s"}}' \
+    "$svc" "$dev" "$port" "$path" "$status" "$WT_USERNAME" "$detail" "$PLATFORM")
   if printf 'header = "Authorization: Bearer %s"\n' "$WT_JWT" | curl -sf --max-time 10 \
-       -X POST "${WT_TENANT_URL}/rest/v1/user_service_configs" \
+       -X POST "${WT_TENANT_URL}/rest/v1/user_service_configs?on_conflict=user_id,device_id,service_slug" \
        -H "apikey: ${WT_TENANT_KEY}" \
        -H "Content-Profile: wikitata" \
        -K - \
