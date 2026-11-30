@@ -3,7 +3,7 @@
 # wikiTaTa — Linux Onboarding. THE one Linux installer (S1253, task 81e3f575; One Instance Law).
 # Reached two ways, both ending here:
 #   1. my.wikitata.com/setup → `bash <(curl -fsSL https://my.wikitata.com/i/<CODE>)` → setup.sh, which hands off to
-#      this script on Linux, carrying WT_USERNAME + WT_JWT (your sign-in) + WT_SB_ANON_KEY.
+#      this script on Linux, carrying WT_USERNAME + WT_JWT (your sign-in) + the tenant pair WT_TENANT_URL / WT_SB_ANON_KEY.
 #   2. An invite activation link: WT_ACTIVATION_TOKEN + WT_USERNAME set, then
 #        bash <(curl -fsSL https://start.wikitata.com/onboard-linux.sh)
 # The wikiTaTa MCP is hosted (https://mcp.wikitata.com/mcp); nothing MCP-related runs on this machine. MCP
@@ -24,7 +24,15 @@ WT_ACTIVATION_TOKEN="${WT_ACTIVATION_TOKEN:-}"
 WT_JWT="${WT_JWT:-}"
 WT_DEVICE_ID=""
 WT_SB_URL="${WT_SB_URL:-https://onoujmfhlrhvcqzjniei.supabase.co}"
-WT_SB_ANON_KEY="${WT_SB_ANON_KEY:-}"
+# Tenant plane (user rows, RLS by the sign-in's sub): address + publishable key travel as ONE pair (task f0bb02cc).
+# The /i/<code> shim sets both; with only part of the pair, the built-in pair (same as setup.sh) is used.
+WT_TENANT_URL_DEFAULT="https://qfvnynyjeydxchtrwznk.supabase.co"
+WT_TENANT_KEY_DEFAULT="sb_publishable_xizlPDZaiw3dusGhPqul3A_28vmrpfu"
+if [ -n "${WT_TENANT_URL:-}" ] && [ -n "${WT_SB_ANON_KEY:-}" ]; then
+  WT_TENANT_KEY="$WT_SB_ANON_KEY"
+else
+  WT_TENANT_URL="$WT_TENANT_URL_DEFAULT"; WT_TENANT_KEY="$WT_TENANT_KEY_DEFAULT"
+fi
 WT_NODE_VERSION="${WT_NODE_VERSION:-20}"
 WT_CONFIG_DIR="$HOME/.config/wikitata"
 WT_LOCAL_LOG="$WT_CONFIG_DIR/install.jsonl"
@@ -83,22 +91,24 @@ wt_svc_upsert() {
   # Best-effort — logs locally on failure, never blocks install.
   # Post-activation: device_id set but no JWT, so REST calls fail gracefully to local log.
   local svc="$1" port="${2:-null}" path="${3:-null}" status="${4:-active}" detail="${5:-}"
-  [ -z "$WT_DEVICE_ID" ] && {
-    log_local "db:$svc" "skipped" "no_device"; return 0
+  [ -z "$WT_JWT" ] && {
+    log_local "db:$svc" "skipped" "no_jwt"; return 0
   }
   local payload
   payload=$(printf '{"service":"%s","port":%s,"local_path":"%s","status":"%s","created_by":"%s","config":{"detail":"%s","platform":"%s"}}' \
     "$svc" "$port" "$path" "$status" "$WT_USERNAME" "$detail" "$PLATFORM")
-  if curl -sf --max-time 10 \
-       -X POST "${WT_SB_URL}/rest/v1/user_service_configs" \
-       -H "apikey: ${WT_SB_ANON_KEY}" \
+  if printf 'header = "Authorization: Bearer %s"\n' "$WT_JWT" | curl -sf --max-time 10 \
+       -X POST "${WT_TENANT_URL}/rest/v1/user_service_configs" \
+       -H "apikey: ${WT_TENANT_KEY}" \
+       -H "Content-Profile: wikitata" \
+       -K - \
        -H "Content-Type: application/json" \
        -H "Prefer: resolution=merge-duplicates" \
        -d "$payload" >/dev/null 2>&1; then
     log_local "db:$svc" "ok" "$detail"
   else
-    warn "DB write queued locally for $svc (network/auth — will retry on reconnect)"
-    log_local "db:$svc" "queued" "$detail"
+    fail "Status row $svc was refused by wikiTaTa (network or sign-in)"
+    log_local "db:$svc" "refused" "$detail"
   fi
 }
 
@@ -323,6 +333,27 @@ else
   info "Skipped — any current browser works; Chrome: https://www.google.com/chrome"
 fi
 log_local "stage2b" "browser" "${BROWSER_BIN:-none}"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 2c — wikiTaTa desktop app (optional; task 29d56685: the ONE desktop installer, my.wikitata.com/i/desktop.sh)
+# ═══════════════════════════════════════════════════════════════════════════════
+step_header "wikiTaTa desktop app (optional)" \
+  "wikiTaTa in its own window — it keeps itself up to date"
+if [ -z "$WT_JWT" ]; then
+  info "Skipped — the download needs your sign-in; run the command from https://my.wikitata.com/setup"
+elif confirm "Install the wikiTaTa desktop app?"; then
+  _DESK_SH="$(curl -fsSL --max-time 30 https://my.wikitata.com/i/desktop.sh 2>/dev/null || true)"
+  # The sign-in reaches the installer as a variable in its own script text: never argv, never the environment.
+  if [ -n "$_DESK_SH" ] && { printf "WT_DESKTOP_JWT='%s'\n" "$WT_JWT"; printf '%s\n' "$_DESK_SH"; } | sh; then
+    ok "wikiTaTa desktop app installed"; log_local "stage2c" "ok" "desktop"
+  else
+    fail "The desktop app didn't install (see the installer's message above) — wikiTaTa works in your browser"
+    log_local "stage2c" "fail" "desktop"
+  fi
+  _DESK_SH=""
+else
+  info "Skipped — wikiTaTa works in your browser at https://my.wikitata.com"
+fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STAGE 3 — Node.js via nvm
@@ -587,7 +618,7 @@ if [ "$SELFHEAL_OK" -eq 1 ]; then
 
   # Config (token_file override — user-level install, no /etc access).
   printf '{\n  "device_id": "%s",\n  "supabase_url": "%s",\n  "anon_key": "%s",\n  "token_file": "%s",\n  "poll_seconds": 30,\n  "burst_seconds": 5,\n  "units": {},\n  "repos": ["%s"],\n  "expected_keychain_keys": ["%s"]\n}\n' \
-    "$WT_DEVICE_ID" "$WT_SB_URL" "$WT_SB_ANON_KEY" "$SELFHEAL_TOKEN_FILE" "$WT_REPO_DIR" "$SELFHEAL_TOKEN_FILE" > "$SELFHEAL_CFG"
+    "$WT_DEVICE_ID" "$WT_TENANT_URL" "$WT_TENANT_KEY" "$SELFHEAL_TOKEN_FILE" "$WT_REPO_DIR" "$SELFHEAL_TOKEN_FILE" > "$SELFHEAL_CFG"
   if node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'))" "$SELFHEAL_CFG" 2>/dev/null; then
     ok "Self-heal config written ($SELFHEAL_CFG)"
     log_local "stage9.5" "config_ok" "$SELFHEAL_CFG"

@@ -18,8 +18,13 @@ try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch 
 Add-Type -AssemblyName System.Security
 
 # ── Config / contract ─────────────────────────────────────────────────────────
-$WT_SB_URL      = if ($env:WT_SB_URL) { $env:WT_SB_URL } else { 'https://onoujmfhlrhvcqzjniei.supabase.co' }
-$WT_SB_ANON_KEY = $env:WT_SB_ANON_KEY
+# The tenant plane (user rows, RLS by the sign-in's sub): its address and publishable key travel as ONE pair (task
+# f0bb02cc). The /i/<code> shim sets both from the same server config; when only part of the pair arrives, the
+# built-in pair is used — never one database's key against another's address (that was "Invalid API key").
+$WtTenantUrlDefault = 'https://qfvnynyjeydxchtrwznk.supabase.co'
+$WtTenantKeyDefault = 'sb_publishable_xizlPDZaiw3dusGhPqul3A_28vmrpfu'
+if ($env:WT_TENANT_URL -and $env:WT_SB_ANON_KEY) { $WT_SB_URL = $env:WT_TENANT_URL; $WT_SB_ANON_KEY = $env:WT_SB_ANON_KEY }
+else { $WT_SB_URL = $WtTenantUrlDefault; $WT_SB_ANON_KEY = $WtTenantKeyDefault }
 $WT_USERNAME    = $env:WT_USERNAME
 $WT_JWT         = $env:WT_JWT
 $CfgDir   = Join-Path $env:APPDATA 'wikitata'
@@ -61,15 +66,10 @@ function WtSvcUpsert([string]$svc, $port, [string]$path, [string]$status, [strin
   $body = @{ service = $svc; port = $port; local_path = $path; status = $status; created_by = $WT_USERNAME; config = @{ detail = $detail; platform = 'windows' } } | ConvertTo-Json -Compress
   try {
     Invoke-RestMethod -Method Post -Uri "$WT_SB_URL/rest/v1/user_service_configs" -TimeoutSec 10 `
-      -Headers @{ apikey = $WT_SB_ANON_KEY; Authorization = "Bearer $WT_JWT"; Prefer = 'resolution=merge-duplicates' } `
+      -Headers @{ apikey = $WT_SB_ANON_KEY; Authorization = "Bearer $WT_JWT"; Prefer = 'resolution=merge-duplicates'; 'Content-Profile' = 'wikitata' } `
       -ContentType 'application/json; charset=utf-8' -Body $body | Out-Null
     LogLocal "db:$svc" 'ok' $detail
-  } catch { LogLocal "db:$svc" 'queued' $detail }
-}
-function WtRpc([string]$fn, [hashtable]$params) {
-  Invoke-RestMethod -Method Post -Uri "$WT_SB_URL/rest/v1/rpc/$fn" -TimeoutSec 15 `
-    -Headers @{ apikey = $WT_SB_ANON_KEY; Authorization = "Bearer $WT_JWT" } `
-    -ContentType 'application/json; charset=utf-8' -Body ($params | ConvertTo-Json -Compress)
+  } catch { Warn2 "Status row $svc was refused: $($_.Exception.Message)"; LogLocal "db:$svc" 'refused' $_.Exception.Message }
 }
 function ProtectToFile([string]$plain, [string]$file, [System.Security.Cryptography.DataProtectionScope]$scope) {
   Add-Type -AssemblyName System.Security
@@ -148,6 +148,25 @@ if ($ChromeExe) {
   } else { Write-Host '  Skipped — you can install Chrome any time from https://www.google.com/chrome' -ForegroundColor DarkGray }
 }
 LogLocal 'stage1b' 'ok' "chrome:$([bool]$ChromeExe)"
+
+# ── STAGE 1c — wikiTaTa desktop app (optional; task 29d56685: the ONE desktop installer, my.wikitata.com/i/desktop.ps1) ──
+Banner 'STAGE 1c — wikiTaTa desktop app (optional)' 'wikiTaTa in its own window — it keeps itself up to date'
+Why 'The same wikiTaTa you use in the browser, in its own app window. You can skip this.'
+if (-not $WT_JWT) {
+  Write-Host '  Skipped — the download needs your sign-in; run the command from https://my.wikitata.com/setup' -ForegroundColor DarkGray
+} else {
+  $yn = Read-Host '  Install the wikiTaTa desktop app? [y/N]'
+  if ($yn -match '^(y|yes)$') {
+    try {
+      $deskPs = Invoke-RestMethod 'https://my.wikitata.com/i/desktop.ps1' -TimeoutSec 30
+      # The sign-in reaches the installer as a variable in its own script text: never argv, never the environment.
+      Invoke-Expression ("`$WtDesktopJwt = '" + $WT_JWT + "'`n" + $deskPs)
+      Ok 'wikiTaTa desktop app installer finished'
+      LogLocal 'stage1c' 'ok' 'desktop'
+    } catch { Warn2 "The desktop app didn't install: $($_.Exception.Message)"; LogLocal 'stage1c' 'fail' $_.Exception.Message }
+    finally { $deskPs = $null }
+  } else { Write-Host '  Skipped — wikiTaTa works in Chrome at https://my.wikitata.com' -ForegroundColor DarkGray }
+}
 
 # ── STAGE 2 — Dependencies (git) ─────────────────────────────────────────────
 Banner 'STAGE 2 — Dependencies' 'git'
@@ -292,10 +311,26 @@ try {
 Banner 'STAGE 7a — wikiTaTa activation' 'CACP coordination token + server-side device registration'
 Why 'The CACP token lets Claude sessions on this machine coordinate through the'
 Why 'Now Board. It is delivered only by this one authenticated exchange.'
+$SelfHealTokenFile = Join-Path $DataDir 'selfheal-token.dpapi'
+$SelfHealHash = ''
+try {
+  New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+  if (-not (Test-Path $SelfHealTokenFile)) {
+    $rng = [byte[]]::new(32); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rng)
+    $tokenPlain = -join ($rng | ForEach-Object { $_.ToString('x2') })
+    ProtectToFile $tokenPlain $SelfHealTokenFile ([System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+  } else {
+    $tokenPlain = [Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($SelfHealTokenFile), $null, 'LocalMachine'))
+  }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $SelfHealHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tokenPlain)) | ForEach-Object { $_.ToString('x2') })
+  Remove-Variable tokenPlain
+} catch { LogLocal 'stage7a' 'selfheal_token' $_.Exception.Message }
+$SelfHealRegistered = $false
 $DeviceId = ''
 if ($WT_JWT) {
   try {
-    $actBody = @{ mode = 'setup'; jwt = $WT_JWT; username = $WT_USERNAME; hostname = $env:COMPUTERNAME; platform = 'windows'; device_label = "Windows — $env:COMPUTERNAME" } | ConvertTo-Json
+    $actBody = @{ mode = 'setup'; jwt = $WT_JWT; username = $WT_USERNAME; selfheal_token_hash = $SelfHealHash; hostname = $env:COMPUTERNAME; platform = 'windows'; device_label = "Windows — $env:COMPUTERNAME" } | ConvertTo-Json
     $act = Invoke-RestMethod -Method Post -Uri 'https://onoujmfhlrhvcqzjniei.supabase.co/functions/v1/activate' -TimeoutSec 25 -ContentType 'application/json; charset=utf-8' -Body $actBody
     if ($act.ok -and $act.cacp_token) {
       ProtectToFile "$($act.cacp_token)" (Join-Path $CfgDir 'wt-cacp.dpapi') ([System.Security.Cryptography.DataProtectionScope]::CurrentUser)
@@ -305,6 +340,7 @@ if ($WT_JWT) {
       Warn2 'CACP token not delivered — first Claude session can re-fetch'
       LogLocal 'stage8b' 'cacp_missing' ''
     }
+    if ($act.selfheal_registered) { $SelfHealRegistered = $true }
     if ($act.device_registered) {
       $DeviceId = "$($act.device_id)"
       Ok "Device registered via exchange: $DeviceId"
@@ -356,31 +392,15 @@ if (-not $DeviceId -or -not (Test-Path (Join-Path $SelfHealDir 'poller.js'))) {
   $SelfHealOk = $false
 }
 if ($SelfHealOk) {
-  New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-  $tokenFile = Join-Path $DataDir 'selfheal-token.dpapi'
-  if (-not (Test-Path $tokenFile)) {
-    $rng = [byte[]]::new(32); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rng)
-    $tokenPlain = -join ($rng | ForEach-Object { $_.ToString('x2') })
-    ProtectToFile $tokenPlain $tokenFile ([System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-    Ok 'Device token generated (DPAPI LocalMachine)'
-  } else {
-    Add-Type -AssemblyName System.Security
-    $tokenPlain = [Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($tokenFile), $null, 'LocalMachine'))
-    Ok 'Device token already present — reusing'
-  }
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  $hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tokenPlain)) | ForEach-Object { $_.ToString('x2') })
-  Remove-Variable tokenPlain
+  if (-not $SelfHealHash) { Warn2 'Self-heal device token could not be made'; $SelfHealOk = $false }
+  else { Ok "Device token ready (DPAPI LocalMachine, $SelfHealTokenFile)" }
 
   @{ device_id = $DeviceId; supabase_url = $WT_SB_URL; anon_key = $WT_SB_ANON_KEY; poll_seconds = 30; burst_seconds = 5; units = @{}; repos = @($RepoDir); expected_keychain_keys = @() } |
     ConvertTo-Json | Set-Content -Path (Join-Path $DataDir 'selfheal.json')
   Ok "Self-heal config written ($DataDir\selfheal.json)"
 
-  try {
-    Invoke-Retry 3 2 { WtRpc 'wt_selfheal_token_set' @{ p_user = $WT_USERNAME; p_device_id = $DeviceId; p_token_hash = $hash } } | Out-Null
-    Ok 'Token hash registered with wikiTaTa'
-    LogLocal 'stage9' 'token_registered' $DeviceId
-  } catch { Warn2 "Token-hash registration failed: $($_.Exception.Message)"; LogLocal 'stage9' 'token_fail' $_.Exception.Message; $SelfHealOk = $false }
+  if ($SelfHealRegistered) { Ok 'Token hash registered with wikiTaTa (activation exchange)'; LogLocal 'stage9' 'token_registered' $DeviceId }
+  else { Warn2 'Token hash was not registered by the activation exchange — re-run setup from https://my.wikitata.com/setup'; LogLocal 'stage9' 'token_fail' 'exchange'; $SelfHealOk = $false }
 }
 if ($SelfHealOk) {
   $nodeExe = (Get-Command node).Source

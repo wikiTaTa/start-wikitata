@@ -252,9 +252,12 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# STEP 2c: wikiTaTa desktop app — OPTIONAL (S1115, task 140b60b2). Feed = signed-in route on my.wikitata.com
-# (S1122, task e9610101): the session token from /i/<code> rides as the wt_tok cookie; the feed hands back a
-# 10-minute signed link to the private bucket, fetched with no credential.
+# STEP 2c: wikiTaTa desktop app — OPTIONAL (S1115, task 140b60b2). ONE desktop installer (task 29d56685): this step
+# hands off to my.wikitata.com/i/desktop.sh, the same installer https://wikitata.com/app uses (Mac .dmg, Linux .deb /
+# AppImage, SHA-256 checked against the release feed, `wikitata-desktop upgrade` left behind). The sign-in from
+# /i/<code> is handed over as the installer's web sign-in: printf is a builtin, so it is never in any argv, and it
+# reaches the installer as a shell variable in its own script text, never the environment. /i/* answers a plain
+# curl; the old /api/wt/desktop feed answered a bare curl with the edge's bot-challenge 403.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 step_header "wikiTaTa desktop app (optional)" "wikiTaTa in its own window — it keeps itself up to date"
@@ -262,7 +265,7 @@ dim "Why: the same wikiTaTa you use in the browser, in its own app window. When 
 dim "     version ships it installs it and switches over while you are away. You can skip this."
 blank
 
-WT_DESKTOP_FEED="https://my.wikitata.com/api/wt/desktop/latest-mac-arm64.json"
+WT_DESKTOP_INSTALLER="https://my.wikitata.com/i/desktop.sh"
 find_wt_app() {
   local a
   for a in "/Applications/wikiTaTa.app" "$HOME/Applications/wikiTaTa.app" /Applications/*.app "$HOME"/Applications/*.app; do
@@ -272,8 +275,8 @@ find_wt_app() {
   return 1
 }
 
-if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
-  warn "The desktop app is published for Apple silicon Macs only right now — skipping."
+if [ "$(uname -s)" != "Darwin" ]; then
+  info "The desktop app step for this computer runs in its own installer — skipping here."
   sleep 1.5
 elif WT_APP="$(find_wt_app)"; then
   ok "wikiTaTa desktop app is already installed — $(plutil -extract CFBundleShortVersionString raw "$WT_APP/Contents/Info.plist" 2>/dev/null)"
@@ -288,35 +291,19 @@ elif ! ask_yn "Install the wikiTaTa desktop app (about 120 MB download)?"; then
   SKIPPED=$((SKIPPED + 1))
   sleep 1.5
 else
-  WT_TMP="$(mktemp -d /tmp/wt-desktop.XXXXXX)"
+  WT_DESKTOP_SH="$(curl -fsSL --max-time 30 "$WT_DESKTOP_INSTALLER" 2>/dev/null || true)"
   WT_OK=0
-  # Token goes in via curl's stdin config (printf is a builtin) — never in argv, where ps would show it.
-  if printf 'header = "Cookie: wt_tok=%s"\n' "$WT_JWT" | curl -fsSL -K - -o "$WT_TMP/latest.json" "$WT_DESKTOP_FEED"; then
-    WT_VER="$(plutil -extract version raw "$WT_TMP/latest.json" 2>/dev/null)"
-    WT_URL="$(plutil -extract url raw "$WT_TMP/latest.json" 2>/dev/null)"
-    WT_SHA="$(plutil -extract sha256 raw "$WT_TMP/latest.json" 2>/dev/null)"
-    info "Downloading wikiTaTa $WT_VER ..."
-    if [ -n "$WT_URL" ] && curl -fL --progress-bar -o "$WT_TMP/app.zip" "$WT_URL" \
-       && [ "$(shasum -a 256 "$WT_TMP/app.zip" | cut -d' ' -f1)" = "$WT_SHA" ] \
-       && ditto -x -k "$WT_TMP/app.zip" "$WT_TMP/x" \
-       && [ "$(plutil -extract CFBundleIdentifier raw "$WT_TMP/x/wikiTaTa.app/Contents/Info.plist" 2>/dev/null)" = "com.wikitata.desktop" ] \
-       && codesign --verify --deep --strict "$WT_TMP/x/wikiTaTa.app" 2>/dev/null; then
-      xattr -dr com.apple.quarantine "$WT_TMP/x/wikiTaTa.app" 2>/dev/null
-      if ditto "$WT_TMP/x/wikiTaTa.app" /Applications/wikiTaTa.app 2>/dev/null; then WT_OK=1
-      else
-        info "Your account can't write to /Applications — installing to ~/Applications instead."
-        mkdir -p "$HOME/Applications" && ditto "$WT_TMP/x/wikiTaTa.app" "$HOME/Applications/wikiTaTa.app" && WT_OK=1
-      fi
-    fi
+  if [ -n "$WT_DESKTOP_SH" ]; then
+    # The installer reports its own progress and errors, and opens the app when it is done.
+    { printf "WT_DESKTOP_JWT='%s'\n" "$WT_JWT"; printf '%s\n' "$WT_DESKTOP_SH"; } | sh && WT_OK=1
   fi
-  rm -rf "$WT_TMP"
+  WT_DESKTOP_SH=""
   blank
   if [ "$WT_OK" = 1 ] && WT_APP="$(find_wt_app)"; then
     ok "wikiTaTa desktop app installed — $(plutil -extract CFBundleShortVersionString raw "$WT_APP/Contents/Info.plist" 2>/dev/null)"
-    dim "$WT_APP (download checked against its published SHA-256)"
-    open "$WT_APP" 2>/dev/null
+    dim "$WT_APP (checked against its published SHA-256; run: wikitata-desktop upgrade to update it by hand)"
   else
-    fail "The desktop app didn't install (download, checksum or signature check failed). wikiTaTa still works in Chrome."
+    fail "The desktop app didn't install (see the installer's message above). wikiTaTa still works in Chrome."
     wait_for_enter
   fi
 fi
