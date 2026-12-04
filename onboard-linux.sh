@@ -38,7 +38,7 @@ WT_CONFIG_DIR="$HOME/.config/wikitata"
 WT_LOCAL_LOG="$WT_CONFIG_DIR/install.jsonl"
 PLATFORM="linux"
 STAGE=0
-TOTAL=14
+TOTAL=16
 ERRORS=0
 PKG_MGR=""
 PKG_INSTALL=""
@@ -357,6 +357,25 @@ elif confirm "Install the wikiTaTa desktop app?"; then
 else
   info "Skipped — wikiTaTa works in your browser at https://my.wikitata.com"
 fi
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STAGE 2d — wikiTaTa browser helper (task dd2ad641): the ONE helper installer, browser-helper.sh (setup.sh runs it too)
+# ═══════════════════════════════════════════════════════════════════════════════
+step_header "wikiTaTa browser helper (optional)" \
+  "A small Chrome extension that opens wikiTaTa links in the app, or in one wikiTaTa tab"
+_HELPER_SH="$(curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/browser-helper.sh" 2>/dev/null || true)"
+if [ -z "$_HELPER_SH" ]; then
+  warn "Couldn't download the browser helper installer — add it later: bash <(curl -fsSL https://start.wikitata.com/browser-helper.sh)"
+  log_local "stage2d" "skip" "helper-download"
+else
+  bash <(printf '%s\n' "$_HELPER_SH"); _HELPER_RC=$?
+  case "$_HELPER_RC" in
+    0) log_local "stage2d" "ok" "helper" ;;
+    3|4) log_local "stage2d" "skip" "helper" ;;
+    *) fail "The browser helper didn't install (see above) — wikiTaTa works in your browser"; log_local "stage2d" "fail" "helper" ;;
+  esac
+fi
+_HELPER_SH=""
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STAGE 3 — Node.js via nvm

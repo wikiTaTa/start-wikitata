@@ -31,7 +31,7 @@ ARROW="${C}→${RST}"
 BAR="${D}═══════════════════════════════════════════════════════════════${RST}"
 
 STEP=0
-TOTAL=11
+TOTAL=12
 ERRORS=0
 SKIPPED=0
 
@@ -65,6 +65,9 @@ echo -e "  ${D}     wikiTaTa and its browser helper are built and tested on Chro
 printf '\n'
 echo -e "  ${C}→${RST}  ${BD}Offers the wikiTaTa desktop app (optional)${RST}"
 echo -e "  ${D}     wikiTaTa in its own window, kept up to date by itself.${RST}"
+printf '\n'
+echo -e "  ${C}→${RST}  ${BD}Offers the wikiTaTa browser helper for Chrome (optional)${RST}"
+echo -e "  ${D}     Opens wikiTaTa links in the app, or in one wikiTaTa tab.${RST}"
 printf '\n'
 echo -e "  ${C}→${RST}  ${BD}Connects your machine to GitHub + installs wikiTaTa shell helpers${RST}"
 echo -e "  ${D}     The wikiTaTa MCP itself is hosted (HTTPS, mcp.wikitata.com) — nothing runs${RST}"
@@ -307,6 +310,32 @@ else
     wait_for_enter
   fi
 fi
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STEP 2d: wikiTaTa browser helper (task dd2ad641) — the ONE helper installer, browser-helper.sh (also run by
+# onboard-linux.sh and on its own). After the desktop app: the helper hands wikiTaTa links to it.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+step_header "wikiTaTa browser helper" "A small Chrome extension that opens wikiTaTa links in the right place"
+dim "Why: wikiTaTa links open in the wikiTaTa app (or in one wikiTaTa tab instead of many),"
+dim "     and a tab running a long job is kept alive. You can skip this."
+blank
+
+WT_HELPER_SH="$(curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/browser-helper.sh" 2>/dev/null || true)"
+if [ -z "$WT_HELPER_SH" ]; then
+  warn "Couldn't download the browser helper installer — add it later: bash <(curl -fsSL https://start.wikitata.com/browser-helper.sh)"
+  SKIPPED=$((SKIPPED + 1))
+  sleep 1.5
+else
+  bash <(printf '%s\n' "$WT_HELPER_SH"); WT_HELPER_RC=$?
+  case "$WT_HELPER_RC" in
+    0) sleep 1.5 ;;
+    3) SKIPPED=$((SKIPPED + 1)); sleep 1.5 ;;
+    4) SKIPPED=$((SKIPPED + 1)); wait_for_enter ;;
+    *) fail "The browser helper didn't install (see above). wikiTaTa still works in Chrome."; wait_for_enter ;;
+  esac
+fi
+WT_HELPER_SH=""
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STEP 3: Node.js
