@@ -10,8 +10,8 @@
 #      fixed folder, so the extension keeps the same id across updates:
 #        macOS  ~/Library/Application Support/wikiTaTa/browser-helper
 #        Linux  ${XDG_DATA_HOME:-~/.local/share}/wikitata/browser-helper
-#   3. If no Chrome profile has that folder loaded yet, opens chrome://extensions and walks the person through
-#      Developer mode → Load unpacked (the helper is not on the Chrome Web Store yet), then checks the profile
+#   3. If no Chrome profile has that folder loaded yet, brings Chrome to the front and walks the person through
+#      chrome://extensions → Developer mode → Load unpacked (the helper is not on the Chrome Web Store yet), then checks the profile
 #      files until Chrome records it.
 #   Already loaded → the files are updated in place; the helper's popup offers the one-click reload.
 #
@@ -42,7 +42,7 @@ BROWSER=""; PROFILE_ROOTS=()
 if [ "$OS" = "Darwin" ]; then
   for a in "/Applications/Google Chrome.app" "$HOME/Applications/Google Chrome.app" /Applications/*.app "$HOME"/Applications/*.app; do
     [ -d "$a" ] || continue
-    [ "$(defaults read "$a/Contents/Info" CFBundleIdentifier 2>/dev/null)" = "com.google.Chrome" ] && { BROWSER="$a/Contents/MacOS/Google Chrome"; break; }
+    [ "$(defaults read "$a/Contents/Info" CFBundleIdentifier 2>/dev/null)" = "com.google.Chrome" ] && { CHROME_APP="$a"; BROWSER="$a/Contents/MacOS/Google Chrome"; break; }
   done
   PROFILE_ROOTS=("$HOME/Library/Application Support/Google/Chrome")
   HELPER_DIR="$HOME/Library/Application Support/wikiTaTa/browser-helper"
@@ -62,14 +62,17 @@ if [ -z "$BROWSER" ]; then
   exit 0
 fi
 
-# Chrome records an unpacked extension with its folder path in the profile's (Secure) Preferences file.
+# Chrome records an unpacked extension with its folder path in the profile's (Secure) Preferences file. On macOS it
+# records the folder's case as it is on disk (an existing ~/Library/Application Support/wikitata makes the path
+# ".../wikitata/browser-helper"), and macOS folder names ignore case, so the match ignores case there.
+GREP_CASE=""; [ "$OS" = "Darwin" ] && GREP_CASE="-i"
 helper_loaded() {
   local root f
   for root in "${PROFILE_ROOTS[@]}"; do
     [ -d "$root" ] || continue
     for f in "$root"/*/"Secure Preferences" "$root"/*/Preferences; do
       [ -f "$f" ] || continue
-      grep -qF "\"$HELPER_DIR\"" "$f" 2>/dev/null && return 0
+      grep -q $GREP_CASE -F "\"$HELPER_DIR\"" "$f" 2>/dev/null && return 0
     done
   done
   return 1
@@ -134,18 +137,21 @@ if [ "$OS" = "Darwin" ]; then printf '%s' "$HELPER_DIR" | pbcopy 2>/dev/null && 
 elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$HELPER_DIR" | wl-copy 2>/dev/null && COPIED=1
 elif command -v xclip >/dev/null 2>&1; then printf '%s' "$HELPER_DIR" | xclip -selection clipboard 2>/dev/null && COPIED=1
 fi
-# Passing the URL to the browser binary hands it to a running Chrome (or starts one); `open` cannot open chrome:// URLs.
-("$BROWSER" "chrome://extensions" >/dev/null 2>&1 &)
+# Bring Chrome to the front. Chrome does not open a chrome:// page handed to it from outside (seen on Chrome 158: a
+# New Tab opens instead), so the person types the address; it is step 1 below.
+if [ "$OS" = "Darwin" ]; then open -a "$CHROME_APP" >/dev/null 2>&1
+else ("$BROWSER" >/dev/null 2>&1 &); fi
 
 echo ""
-echo -e "  ${BD}Chrome is opening its Extensions page. Three clicks there:${RST}"
+echo -e "  ${BD}Chrome is opening. Four steps there:${RST}"
 echo ""
-echo -e "   ${BD}1.${RST} Turn on ${BD}Developer mode${RST} (switch at the top right)."
-echo -e "   ${BD}2.${RST} Click ${BD}Load unpacked${RST} (top left)."
+echo -e "   ${BD}1.${RST} In the address bar, type ${BD}chrome://extensions${RST} and press Return."
+echo -e "   ${BD}2.${RST} Turn on ${BD}Developer mode${RST} (switch at the top right)."
+echo -e "   ${BD}3.${RST} Click ${BD}Load unpacked${RST} (top left)."
 if [ "$OS" = "Darwin" ]; then
-  echo -e "   ${BD}3.${RST} Press ${BD}⌘ Shift G${RST}, paste with ${BD}⌘ V${RST}$([ $COPIED = 1 ] && echo " (the folder is on your clipboard)"), press Return, then click ${BD}Select${RST}."
+  echo -e "   ${BD}4.${RST} Press ${BD}⌘ Shift G${RST}, paste with ${BD}⌘ V${RST}$([ $COPIED = 1 ] && echo " (the folder is on your clipboard)"), press Return, then click ${BD}Select${RST}."
 else
-  echo -e "   ${BD}3.${RST} Type or paste the folder below$([ $COPIED = 1 ] && echo " (it is on your clipboard)"), then click ${BD}Select${RST} / ${BD}Open${RST}."
+  echo -e "   ${BD}4.${RST} Type or paste the folder below$([ $COPIED = 1 ] && echo " (it is on your clipboard)"), then click ${BD}Select${RST} / ${BD}Open${RST}."
 fi
 echo ""
 dim "Folder: $HELPER_DIR"
