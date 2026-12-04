@@ -16,7 +16,8 @@
 #   Already loaded → the files are updated in place; the helper's popup offers the one-click reload.
 #
 # Exit: 0 loaded (or nothing to do), 3 skipped by the person, 4 not loaded after the walk-through, 1 error.
-# Env: WT_HELPER_YES=1 answers the install question yes (for a parent installer that already asked);
+# Env: WT_HELPER_PROFILE_ROOT=<Chrome user-data folder> checks that profile set instead of the default;
+#      WT_HELPER_YES=1 answers the install question yes (for a parent installer that already asked);
 #      WT_HELPER_NO_WALK=1 installs the files only (tests / beds); WT_HELPER_TAG=vX.Y.Z pins a release.
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -31,7 +32,7 @@ warn() { echo -e "  ${Y}⚠${RST}  $1"; }
 err()  { echo -e "  ${R}✗${RST}  $1"; }
 info() { echo -e "  ${C}→${RST}  $1"; }
 dim()  { echo -e "  ${D}$1${RST}"; }
-TTY=/dev/tty; [ -r "$TTY" ] || TTY=/dev/stdin
+TTY=/dev/tty; { : <"$TTY"; } 2>/dev/null || TTY=/dev/stdin  # a run with no terminal (ssh, a bed) reads stdin instead
 ask_yn() { local a; printf "  ${Y}${BD}%s${RST} [y/N]: " "$1"; read -r a <"$TTY" || a=""; case "$a" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac; }
 
 OS="$(uname -s)"
@@ -52,6 +53,9 @@ else
   PROFILE_ROOTS=("$HOME/.config/google-chrome" "$HOME/.config/chromium" "$HOME/snap/chromium/common/chromium")
   HELPER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wikitata/browser-helper"
 fi
+
+# WT_HELPER_PROFILE_ROOT=<folder> checks that Chrome user-data folder instead (a second Chrome, Beta / Canary, or a test bed).
+[ -n "${WT_HELPER_PROFILE_ROOT:-}" ] && PROFILE_ROOTS=("$WT_HELPER_PROFILE_ROOT")
 
 if [ -z "$BROWSER" ]; then
   info "No Chrome found — the browser helper is a Chrome extension, so there is nothing to install here."
