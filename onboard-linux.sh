@@ -515,7 +515,8 @@ store_secret() {
   esac
 }
 
-[ -n "$WT_DEVICE_ID" ] && store_secret "WT_DEVICE_ID" "$WT_DEVICE_ID" || warn "WT_DEVICE_ID empty — skipping credential storage"
+# A brand-new account has no device id yet (stage 0): the first Claude session registers this device, so this is the normal path, not a warning.
+if [ -n "$WT_DEVICE_ID" ]; then store_secret "WT_DEVICE_ID" "$WT_DEVICE_ID"; else dim "This device is registered at your first Claude session — nothing to store yet"; fi
 
 log_local "stage6" "creds_ok" "backend:$CRED_BACKEND"
 wt_svc_upsert "credential:backend" "null" "$CRED_BACKEND" "active" "$WT_SECRETS_FILE"
