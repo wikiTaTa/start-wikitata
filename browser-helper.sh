@@ -52,6 +52,13 @@ else
   done
   PROFILE_ROOTS=("$HOME/.config/google-chrome" "$HOME/.config/chromium" "$HOME/snap/chromium/common/chromium")
   HELPER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wikitata/browser-helper"
+  # The Chromium snap cannot read hidden folders in the home folder (~/.local is blocked inside its sandbox, measured on
+  # Ubuntu 26.04 with Chromium 158), so Load unpacked could never reach the folder above. Its own ~/snap/chromium/common is
+  # readable from inside the snap and from outside.
+  _BPATH="$(command -v "$BROWSER" 2>/dev/null)"
+  case "$_BPATH $(readlink -f "$_BPATH" 2>/dev/null)" in
+    /snap/*|*/usr/bin/snap|*/snapd/snapd) HELPER_DIR="$HOME/snap/chromium/common/wikitata/browser-helper" ;;
+  esac
 fi
 
 # WT_HELPER_PROFILE_ROOT=<folder> checks that Chrome user-data folder instead (a second Chrome, Beta / Canary, or a test bed).
