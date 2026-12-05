@@ -169,6 +169,22 @@ if (-not $WT_JWT) {
   } else { Write-Host '  Skipped — wikiTaTa works in Chrome at https://my.wikitata.com' -ForegroundColor DarkGray }
 }
 
+# ── STAGE 1d — wikiTaTa browser helper (optional; task c5c1c3f2: browser-helper.ps1, the Windows twin of browser-helper.sh) ──
+Banner 'STAGE 1d — wikiTaTa browser helper (optional)' 'a small Chrome extension that opens wikiTaTa links in the app, or in one wikiTaTa tab'
+try {
+  $helperPs = Invoke-RestMethod "$(if ($env:WT_BASE) { $env:WT_BASE } else { 'https://start.wikitata.com' })/browser-helper.ps1" -TimeoutSec 30
+  $WtHelperRc = 1
+  Invoke-Expression $helperPs
+  switch ($WtHelperRc) {
+    0 { LogLocal 'stage1d' 'ok' 'helper' }
+    { $_ -in 3, 4 } { LogLocal 'stage1d' 'skip' 'helper' }
+    default { Warn2 "The browser helper didn't install (see above) — wikiTaTa works in your browser"; LogLocal 'stage1d' 'fail' 'helper' }
+  }
+} catch {
+  Write-Host '  Couldn''t download the browser helper installer — add it later: irm https://start.wikitata.com/browser-helper.ps1 | iex' -ForegroundColor DarkGray
+  LogLocal 'stage1d' 'skip' 'helper-download'
+} finally { $helperPs = $null }
+
 # ── STAGE 2 — Dependencies (git) ─────────────────────────────────────────────
 Banner 'STAGE 2 — Dependencies' 'git'
 Why 'git is needed to clone the wikiTaTa repo and pull future updates.'
