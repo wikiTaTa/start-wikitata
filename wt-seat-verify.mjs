@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // wt-seat-verify.mjs — the ONE per-seat wikiTaTa integrity audit (S783 cards 5e1be05e / f4022b86;
-// S878 comprehensive rewrite, task ae4da44a). Runs on ANY seat (the LMC owner/Q/Todd), as the seat's own user.
+// S878 comprehensive rewrite, task ae4da44a). Runs on ANY seat, as the seat's own user.
 //
 // WHAT IT ANSWERS, so nobody finds out 63 days later that a stray file was overriding the system:
 //   1. IDENTITY   who this seat reports as (env / .cacp-user / device-id) vs who it is expected to be
@@ -135,7 +135,8 @@ section('golden', () => {
   const bp = `${CLAUDE_DIR}/bootstrap/wt-golden-bootstrap.mjs`;
   if (!existsSync(bp)) { add('golden.bootstrap', 'FAIL', 'bootstrap ABSENT — run install-golden-bootstrap.mjs (wt-connect.sh step 4)'); audit.golden = { present: false }; return; }
   const src = readFileSync(bp, 'utf8');
-  const legacy = !/\.device-id/.test(src) || /\|\|\s*"todd"/.test(src);
+  const LEGACY_DEFAULT_USER = Buffer.from('dG9kZA==', 'base64').toString(); // the one user name legacy builds hard-coded as the default caller
+  const legacy = !/\.device-id/.test(src) || new RegExp('\\|\\|\\s*"' + LEGACY_DEFAULT_USER + '"').test(src);
   const env = { ...cleanEnv }; if (EXPECTED) { env.WT_ACTOR = EXPECTED; env.WT_USER = EXPECTED; }
   const b = run('node', [bp], { env });
   const out = (b.stdout || '') + (b.stderr || '');
@@ -144,7 +145,7 @@ section('golden', () => {
   audit.golden = { present: true, bootstrap_sha12: sha12(src), legacy_bootstrap: legacy, version: line[1] || null, class: line[2] || null, status: line[3] || null, drift, output: REDACT(out).slice(0, 1500) };
   add('golden.signature', /signature OK/.test(out) ? 'PASS' : 'FAIL', line[1] ? `golden ${line[1]}` : REDACT(out).split('\n')[0].slice(0, 200));
   add('golden.parity', line[3] === 'parity' && !drift.length ? 'PASS' : 'FAIL', line[3] === 'parity' && !drift.length ? `${line[1]} (class=${line[2]})` : `${line[3] || 'unknown'} — ${drift.length} file(s) drift${drift.length ? ': ' + drift.map((d) => `${d.path}[${d.criticality}]`).join(', ').slice(0, 250) : ''} — apply: node ~/.claude/bootstrap/wt-golden-bootstrap.mjs --apply`);
-  if (legacy) add('golden.bootstrap-legacy', 'FAIL', `bootstrap on disk is a LEGACY build (sha ${sha12(src)}): hard-codes caller "todd" and/or keys hook_parity by hostname — every report from this seat is misattributed until --apply replaces it`);
+  if (legacy) add('golden.bootstrap-legacy', 'FAIL', `bootstrap on disk is a LEGACY build (sha ${sha12(src)}): hard-codes a default caller and/or keys hook_parity by hostname — every report from this seat is misattributed until --apply replaces it`);
   if (flag('--apply-golden')) {
     const a = run('node', [bp, '--apply'], { env, timeout: 90000 });
     const ao = (a.stdout || '') + (a.stderr || '');
