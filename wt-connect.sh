@@ -220,7 +220,7 @@ else
 fi
 c ""
 c "Backups (full revert): $BK"
-c "Full transcript (send this to Todd if anything failed): $LOG"
+c "Full transcript (send this to your wikiTaTa administrator if anything failed): $LOG"
 # Run by an installer (WT_WIZARD=1), the installer ends with the system check page, which carries these steps.
 if [ "${WT_WIZARD:-}" != "1" ]; then
   c ""

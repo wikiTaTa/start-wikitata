@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "description": "wikiTaTa developer onboarding — setup wizard + terminal server",
   "license": "MIT",
-  "author": "Todd Lamothe",
+  "author": "wikiTaTa",
   "repository": {
     "type": "git",
     "url": "git+ssh://git@github.com/wikiTaTa/start-wikitata.git"
