@@ -57,7 +57,19 @@ info()  { printf "  ${ARROW}  %s\n" "$1"; }
 dim()   { printf "  ${D}%s${RST}\n" "$1"; }
 blank() { echo ""; }
 has()   { command -v "$1" >/dev/null 2>&1; }
-die()   { printf "\n  ${R}${BD}FATAL: %s${RST}\n\n" "$1" >&2; exit 1; }
+# A stop is never silent (Dec 17 2026): it says what failed and where the full output is, keeps a record on this
+# machine, and tells the person's wikiTaTa account which step failed (the onboard:status row), so the failure can be
+# seen and fixed without this terminal. A failure after the account link reaches it; one before it stays in the log.
+die()   {
+  printf "\n  ${R}${BD}Setup stopped at step %s of %s: %s${RST}\n" "$STAGE" "$TOTAL" "$1" >&2
+  printf "  ${D}What happened is saved in %s${RST}\n" "$WT_LOCAL_LOG" >&2
+  printf "  ${D}Fix the line above, then run the same command again from my.wikitata.com/setup (a fresh code).${RST}\n\n" >&2
+  log_local "stage$STAGE" "fatal" "$(oneline "$1")"
+  type wt_svc_upsert >/dev/null 2>&1 && wt_svc_upsert "onboard:status" "null" "$WT_CONFIG_DIR" "failed" "step $STAGE: $(oneline "$1")" 2>/dev/null
+  exit 1
+}
+# one line of plain text that is safe inside the JSON these records are written as
+oneline() { printf '%s' "$1" | tr '\n\r\t' '   ' | tr -d '"\\' | cut -c1-300; }
 
 step_header() {
   STAGE=$((STAGE + 1))
@@ -285,6 +297,7 @@ install_pkg() {
   local pkg="$1" check="${2:-$1}"
   has "$check" && { ok "$pkg — already installed"; return 0; }
   info "Installing $pkg..."
+  if [ "$PKG_MGR" = "apt" ]; then apt_install "$pkg"; has "$check" || fail "$pkg is still missing after the install — see $APT_LOG"; return 0; fi
   if retry 3 2 $PKG_INSTALL "$pkg" >/dev/null 2>&1; then
     has "$check" && ok "$pkg installed" || {
       fail "$pkg install appeared to succeed but binary not found — check PATH"
@@ -294,8 +307,29 @@ install_pkg() {
   fi
 }
 
+# apt (Dec 17 2026): a machine whose package list is older than the newest security update asks the mirror for a
+# version it no longer has (404), so the install must refresh the list first. Another update running (Software
+# Updater, unattended-upgrades on a fresh desktop) holds the package lock: wait for it instead of failing. On a failure
+# the person sees apt's own error lines, and the whole output is kept in apt.log next to the install record.
+APT_LOG="$WT_CONFIG_DIR/apt.log"
+apt_install() {
+  mkdir -p "$WT_CONFIG_DIR"; : > "$APT_LOG"
+  local lock=(-o DPkg::Lock::Timeout=600)
+  info "Refreshing the package list (waits for any other update to finish)..."
+  sudo apt-get "${lock[@]}" update >>"$APT_LOG" 2>&1 || warn "The package list did not refresh completely — trying the install anyway"
+  info "Installing $*..."
+  if retry 2 5 sudo DEBIAN_FRONTEND=noninteractive apt-get "${lock[@]}" install -y "$@" >>"$APT_LOG" 2>&1; then
+    ok "$* installed"; log_local "stage$STAGE" "ok" "apt install $*"; return 0
+  fi
+  local why; why=$(grep -E '^(E|Err):' "$APT_LOG" | awk '!seen[$0]++' | tail -3)
+  fail "Could not install $* with apt"
+  [ -n "$why" ] && printf '%s\n' "$why" | sed 's/^/       /' >&2
+  dim "Full apt output: $APT_LOG"
+  log_local "stage$STAGE" "apt_failed" "$(oneline "${why:-apt install $* failed}")"
+}
+
 case "$PKG_MGR" in
-  apt)     $PKG_INSTALL build-essential curl git >/dev/null 2>&1 && ok "build-essential + curl + git" || fail "apt install failed" ;;
+  apt)     apt_install build-essential curl git ;;
   dnf)     $PKG_INSTALL "@development-tools" curl git >/dev/null 2>&1 && ok "dev-tools + curl + git" || fail "dnf install failed" ;;
   pacman)  $PKG_INSTALL base-devel curl git >/dev/null 2>&1 && ok "base-devel + curl + git" || fail "pacman install failed" ;;
   zypper)  $PKG_INSTALL -t pattern devel_basis curl git >/dev/null 2>&1 && ok "devel_basis + curl + git" || fail "zypper install failed" ;;
