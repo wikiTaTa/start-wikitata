@@ -724,12 +724,11 @@ async function submitHelp(e){
   btn.disabled = true; btn.textContent = 'Sending…';
   var email = hv('h-email');
   var payload = {
-    name: hv('h-name'), email: email, issue: hv('h-issue'),
-    diagnostics: diagOptedIn() ? buildDiag() : '(user chose not to include diagnostics)',
-    _replyto: email, _subject: 'wikiTaTa help request — ' + (hv('h-name') || email)
+    name: hv('h-name'), email: email, topic: 'Help request (setup page)', page: location.href,
+    message: hv('h-issue') + '\n\n--- Diagnostics ---\n' + (diagOptedIn() ? buildDiag() : '(user chose not to include diagnostics)')
   };
   try {
-    var r = await fetch('https://formspree.io/f/mojpezob', {
+    var r = await fetch('https://wikitata.com/api/inquiry', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: JSON.stringify(payload)
     });
