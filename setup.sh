@@ -61,7 +61,7 @@ echo -e "  ${D}     Node.js, Homebrew, and Xcode CLT are the runtime foundation.
 echo -e "  ${D}     Claude Code and the wikiTaTa MCP server both run on Node.js.${RST}"
 printf '\n'
 echo -e "  ${C}→${RST}  ${BD}Makes sure Google Chrome is installed${RST}"
-echo -e "  ${D}     wikiTaTa and its browser helper are built and tested on Chrome.${RST}"
+echo -e "  ${D}     We recommend it: Claude's browser extension and the wikiTaTa one both work in it.${RST}"
 printf '\n'
 echo -e "  ${C}→${RST}  ${BD}Offers the wikiTaTa desktop app (optional)${RST}"
 echo -e "  ${D}     wikiTaTa in its own window, kept up to date by itself.${RST}"
@@ -201,8 +201,8 @@ fi
 # ═══════════════════════════════════════════════════════════════════════════════
 
 step_header "Google Chrome" "The browser wikiTaTa and its helper extension are built and tested on"
-dim "Why: wikiTaTa runs in your browser, and the wikiTaTa browser helper is a Chrome"
-dim "     extension. Checking now means the rest of setup opens in the right place."
+dim "Why: we recommend Chrome. Claude's browser extension and the wikiTaTa browser"
+dim "     helper both work in it. You can say no and carry on with the browser you have."
 blank
 
 CHROME_DMG_URL="https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
