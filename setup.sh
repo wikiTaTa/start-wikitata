@@ -164,6 +164,8 @@ app_no()   { say_app why "$1"; say_app detail "${2:-}"; if [ "$1" = cancelled ];
 added()    { mkdir -p "$WT_ADDED"; [ -f "$WT_ADDED/$1" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$WT_ADDED/$1"; }
 cpu()      { if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo arm64; else echo x64; fi; }
 apple_tools() { xcode-select -p >/dev/null 2>&1; }
+# Installed to the end, not only their folder: git and python3 start. Called by their full path, because /usr/bin/git opens Apple's window.
+apple_ready() { apple_tools && "$(xcode-select -p)/usr/bin/git" --version >/dev/null 2>&1 && "$(xcode-select -p)/usr/bin/python3" --version >/dev/null 2>&1; }
 node_ok()  { command -v node >/dev/null 2>&1 && [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]; }
 claude_ok() { command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1; }
 signed_in() { claude auth status 2>/dev/null </dev/null | grep -q '"loggedIn": *true'; }
@@ -210,9 +212,12 @@ app_step() {
       if ! apple_tools; then
         say_app ask apple        # Apple's own window opens now; the person answers it there
         xcode-select --install || true
-        sleep 3
-        until apple_tools; do
-          pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_tools || app_no cancelled "Apple's window was closed"; }
+        sleep 3; i=""
+        until apple_ready; do
+          # Measured Dec 30 2026 on macOS 14: these files appear when the person has agreed. From then on Apple downloads and installs, and
+          # nobody has to press anything: `ask` is taken back.
+          [ -z "$i" ] && ls /Library/Updates/*/CLTools_* >/dev/null 2>&1 && { i=1; say_app ask ""; }
+          pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_ready || app_no cancelled "Apple's window was closed"; }
           sleep 2
         done
         added apple-tools
@@ -331,6 +336,7 @@ step_lines() {
     wt:ask=apple)    echo -e "  ${ARROW}  ${BD}A window from Apple is open.${RST} It may be behind your other windows."
                      echo "     Press Install there, then agree to Apple's terms if you accept them. Nothing goes on until you answer it." ;;
     wt:ask=claude)   echo -e "  ${ARROW}  ${BD}Claude waits for you in your browser.${RST} Say yes on its page, with your Claude account." ;;
+    wt:ask=)         echo "     Thank you. Apple downloads and installs its tools now. Nothing to press until it is done." ;;
     wt:ask=wikitata) echo -e "  ${ARROW}  ${BD}wikiTaTa waits for you in your browser.${RST} Say yes on its page." ;;
     wt:*) printf '%s\n' "$line" >>"$1" ;;
   esac; done
