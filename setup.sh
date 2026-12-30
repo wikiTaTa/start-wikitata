@@ -9,7 +9,7 @@ set -uo pipefail
 # ── Accept username as argument (pre-filled from web page) ───────────────────
 # S1216: keep a username the /i/<code> shim EXPORTED. This line used to be "${1:-}", which wiped the shim's
 # WT_USERNAME, so every signed-in one-liner fell into the "no username → open the browser" exit below.
-WT_USERNAME="${1:-${WT_USERNAME:-}}"
+[ "${1:-}" = "--step" ] || WT_USERNAME="${1:-${WT_USERNAME:-}}"
 
 # ── Linux → the ONE Linux installer (S1253, task 81e3f575; One Instance Law) ──
 # /i/<code> serves this script to Mac AND Linux. Everything below is macOS (Xcode, Homebrew, keychain, launchd), so
@@ -34,6 +34,245 @@ STEP=0
 TOTAL=12
 ERRORS=0
 SKIPPED=0
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+# Y/N consent for anything this script downloads or installs (catMarvin, S1115). Default = no.
+ask_yn() {
+  local _yn
+  printf "  ${Y}${BD}%s${RST} [y/N]: " "$1"
+  read -r _yn </dev/tty
+  case "$_yn" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+step_header() {
+  STEP=$((STEP + 1))
+  clear
+  printf '\n\n\n'
+  echo -e "  ${BAR}"
+  echo -e "  ${BD}wikiTaTa Developer Setup${RST}                          ${D}step $STEP of $TOTAL${RST}"
+  echo -e "  ${BAR}"
+  printf '\n'
+  echo -e "  ${BD}${C}$1${RST}"
+  echo -e "  ${D}$2${RST}"
+  printf '\n'
+}
+
+ok()    { echo -e "  ${OK}  $1"; }
+fail()  { echo -e "  ${FAIL}  $1"; ERRORS=$((ERRORS + 1)); }
+warn()  { echo -e "  ${WARN}  $1"; }
+info()  { echo -e "  ${ARROW}  $1"; }
+dim()   { echo -e "  ${D}$1${RST}"; }
+blank() { echo ""; }
+
+wait_for_enter() {
+  blank
+  echo -e "  ${D}────────────────────────────────────────────────${RST}"
+  read -p "  Press Enter to continue... " _unused
+}
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+# ── Seat sign-in (S1216, tasks af10e2bc / f2b13ddf) ─────────────────────────────
+# When the /i/<code> shim from my.wikitata.com/setup provided a lobby JWT (WT_JWT — the WorkOS sign-in), ONE activate
+# exchange registers the device + self-heal hash and returns this seat's CACP token. The token goes straight into the
+# login keychain as WT_CACP_TOKEN — the item every golden hook reads (it used to land under `wikitata-cacp`, which no
+# hook reads, so the seat looked tokenless). It is written with `security -i` fed on STDIN (printf is a shell builtin),
+# so it is never in any process's argv. The golden bootstrap then pulls the rest of this seat's secrets with it.
+SH_HASH=""; WT_DEVICE_ID=""; DEV_REGISTERED="false"; SH_REGISTERED="false"
+wt_activate_seat() {
+  if ! /usr/bin/security find-generic-password -a "$USER" -s wt-selfheal-token >/dev/null 2>&1; then
+    printf 'add-generic-password -U -a "%s" -s wt-selfheal-token -w "%s"\n' "$USER" "$(openssl rand -hex 32)" \
+      | /usr/bin/security -i >/dev/null 2>&1 && ok "Self-heal device token created (login keychain)" \
+      || warn "Keychain write failed — self-heal token pending"
+  fi
+  local tok
+  tok="$(/usr/bin/security find-generic-password -a "$USER" -s wt-selfheal-token -w 2>/dev/null || true)"
+  [ -n "$tok" ] && SH_HASH=$(printf '%s' "$tok" | shasum -a 256 | cut -d' ' -f1)
+  tok=""
+  if [ -z "${WT_JWT:-}" ]; then
+    if /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1; then
+      ok "Seat token already in the keychain (WT_CACP_TOKEN)"
+    else
+      warn "No sign-in token in this run — start from https://my.wikitata.com/setup to sign in, and this seat gets its token automatically"
+    fi
+    return 0
+  fi
+  local payload resp cacp
+  payload=$(printf '%s\n%s\n%s\n' "$WT_JWT" "$WT_USERNAME" "$SH_HASH" | python3 -c '
+import json, socket, sys
+jwt, user, sh = (sys.stdin.read().split("\n") + ["", "", ""])[:3]
+print(json.dumps({
+  "mode": "setup",
+  "jwt": jwt,
+  "username": user,
+  "selfheal_token_hash": sh,
+  "hostname": socket.gethostname(),
+  "platform": "darwin",
+  "device_label": socket.gethostname().split(".")[0],
+}))' 2>/dev/null)
+  resp=$(printf '%s' "$payload" | curl -sf --max-time 25 \
+    -X POST "https://onoujmfhlrhvcqzjniei.supabase.co/functions/v1/activate" \
+    -H "Content-Type: application/json" --data-binary @- 2>/dev/null || true)
+  payload=""
+  if [ -z "$resp" ]; then
+    warn "Activation exchange unreachable — re-run setup from https://my.wikitata.com/setup to finish signing this seat in"
+    return 0
+  fi
+  WT_DEVICE_ID=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("device_id") or "")' 2>/dev/null || echo "")
+  DEV_REGISTERED=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("true" if d.get("device_registered") else "false")' 2>/dev/null || echo "false")
+  SH_REGISTERED=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("true" if d.get("selfheal_registered") else "false")' 2>/dev/null || echo "false")
+  cacp=$(printf '%s' "$resp" | python3 -c 'import sys,json,re;t=json.load(sys.stdin).get("cacp_token") or "";print(t if re.fullmatch(r"[0-9a-f]{32,128}",t) else "")' 2>/dev/null || echo "")
+  resp=""
+  if [ -n "$cacp" ]; then
+    printf 'add-generic-password -U -a "%s" -s WT_CACP_TOKEN -l "wikiTaTa seat token" -w "%s"\n' "$USER" "$cacp" \
+      | /usr/bin/security -i >/dev/null 2>&1 \
+      && /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 \
+      && ok "Seat token stored (login keychain: WT_CACP_TOKEN)" \
+      || warn "Seat token keychain write failed — re-run setup from https://my.wikitata.com/setup"
+  else
+    warn "Seat token not delivered by the activation exchange — re-run setup from https://my.wikitata.com/setup"
+  fi
+  cacp=""
+  [ "$DEV_REGISTERED" = "true" ] && ok "Device registered with wikiTaTa ($WT_DEVICE_ID)"
+  [ "$SH_REGISTERED" = "true" ] && ok "Self-heal token hash registered server-side"
+  return 0
+}
+# ═══════════════════════════════════════════════════════════════════════════════
+# APP MODE: the wikiTaTa app runs this same installer, one step per call, and draws the result.
+#   bash setup.sh --step look|claude|tools|login|connect|hello|remove
+# It asks nothing, clears nothing and needs no administrator password. Answers are `wt:key=value` lines on stdout;
+# everything else goes to the log. `wt:state=ok|failed|cancelled`, and `wt:why=` one of the app's step-help reasons
+# (offline, server, signed-out, changed, refused, space, permission, cancelled, unknown).
+# `connect` reads the sign-in from STDIN (line 1 the token, line 2 the username): never argv, never the environment.
+# What a step adds is written to $WT_ADDED, so `remove` takes out what we put there and nothing else.
+# ═══════════════════════════════════════════════════════════════════════════════
+WT_HOME="$HOME/.local/share/wikitata"; WT_ADDED="$WT_HOME/added"
+WT_NODE_V=24.24.0; WT_JQ_V=1.8.1
+WT_BIN="$HOME/.local/bin"
+WT_PATH_MARK='# added by wikiTaTa: finds Claude Code'
+say_app()  { printf 'wt:%s=%s\n' "$1" "$2" >&3; }
+app_ok()   { say_app state ok; exit 0; }
+app_no()   { say_app why "$1"; say_app detail "${2:-}"; if [ "$1" = cancelled ]; then say_app state cancelled; exit 3; fi; say_app state failed; exit 1; }
+added()    { mkdir -p "$WT_ADDED"; [ -f "$WT_ADDED/$1" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$WT_ADDED/$1"; }
+cpu()      { if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo arm64; else echo x64; fi; }
+apple_tools() { xcode-select -p >/dev/null 2>&1; }
+node_ok()  { command -v node >/dev/null 2>&1 && [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]; }
+claude_ok() { command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1; }
+signed_in() { claude auth status 2>/dev/null </dev/null | grep -q '"loggedIn": *true'; }
+seat_user() { cat "$HOME/.claude/hooks/.cacp-user" 2>/dev/null; }
+rules_ok() { [ -s "$HOME/.claude/CLAUDE.md" ] && [ -s "$HOME/.claude/hooks/.cacp-user" ] && grep -q wt-golden-bootstrap "$HOME/.claude/settings.json" 2>/dev/null; }
+# get <url> <file> <sha256>: curl's own exit code says which reason it was.
+get() {
+  local rc=0; curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$2" "$1" || rc=$?
+  case $rc in 0) ;; 5|6|7|28|35|52|56) app_no offline "curl $rc" ;; 18) app_no changed "curl $rc" ;; 23) app_no space "curl $rc" ;; *) app_no server "curl $rc" ;; esac
+  [ -z "${3:-}" ] || [ "$(shasum -a 256 "$2" | cut -d' ' -f1)" = "$3" ] || app_no changed "checksum"
+}
+app_step() {
+  local t sum c con i
+  mkdir -p "$HOME/Library/Logs/wikiTaTa"; exec 3>&1 >>"$HOME/Library/Logs/wikiTaTa/add-computer.log" 2>&1
+  echo "── $(date '+%Y-%m-%d %I:%M:%S %p %Z') step $1"
+  export PATH="$WT_BIN:$PATH"
+  t="$(mktemp -d "${TMPDIR:-/tmp}/wt-app.XXXXXX")" || app_no space "mktemp"
+  trap 'rm -rf "'"$t"'"' EXIT; trap 'say_app state cancelled; exit 3' INT TERM
+  case "$1" in
+    look)
+      apple_tools && say_app apple yes || say_app apple no
+      node_ok && say_app node yes || say_app node no
+      if claude_ok; then say_app claude "$(claude --version | cut -d' ' -f1)"; signed_in && say_app login yes || say_app login no; else say_app claude no; say_app login no; fi
+      rules_ok && say_app rules yes || say_app rules no
+      say_app user "$(seat_user)"
+      for i in "$WT_ADDED"/*; do [ -f "$i" ] && say_app "added.$(basename "$i")" "$(cat "$i")"; done
+      app_ok ;;
+    tools)
+      mkdir -p "$WT_HOME" "$WT_BIN" || app_no permission "$WT_HOME"
+      if ! node_ok; then
+        c="$(cpu)"; [ "$c" = arm64 ] && sum=a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14 || sum=584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272
+        get "${WT_NODE_FROM:-https://nodejs.org/dist}/v$WT_NODE_V/node-v$WT_NODE_V-darwin-$c.tar.gz" "$t/node.tgz" "$sum"
+        mkdir "$t/node" && tar -xzf "$t/node.tgz" -C "$t/node" --strip-components 1 || app_no space "node"
+        rm -rf "$WT_HOME/node" && mv "$t/node" "$WT_HOME/node" && ln -sf "$WT_HOME/node/bin/node" "$WT_BIN/node" || app_no permission "node"
+        added node
+        node_ok || app_no unknown "node does not start"
+      fi
+      if ! command -v jq >/dev/null 2>&1; then
+        [ "$(cpu)" = arm64 ] && { c=arm64; sum=a9fe3ea2f86dfc72f6728417521ec9067b343277152b114f4e98d8cb0e263603; } || { c=amd64; sum=e80dbe0d2a2597e3c11c404f03337b981d74b4a8504b70586c354b7697a7c27f; }
+        get "https://github.com/jqlang/jq/releases/download/jq-$WT_JQ_V/jq-macos-$c" "$t/jq" "$sum"
+        chmod 755 "$t/jq" && mv "$t/jq" "$WT_BIN/jq" || app_no permission "jq"
+        added jq
+      fi
+      if ! apple_tools; then
+        say_app ask apple        # Apple's own window opens now; the person answers it there
+        xcode-select --install || true
+        sleep 3
+        until apple_tools; do
+          pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_tools || app_no cancelled "Apple's window was closed"; }
+          sleep 2
+        done
+        added apple-tools
+      fi
+      app_ok ;;
+    claude)
+      if ! claude_ok; then
+        get https://claude.ai/install.sh "$t/install.sh"
+        bash "$t/install.sh" </dev/null || { curl -fsS --max-time 15 -o /dev/null https://downloads.claude.ai/claude-code-releases/latest && app_no unknown "Anthropic's installer" || app_no offline "Anthropic's installer"; }
+        added claude
+        # Anthropic's own signature, or it is not used.
+        codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW"' "$(readlink -f "$WT_BIN/claude")" || app_no refused "signature"
+        claude_ok || app_no unknown "claude does not start"
+      fi
+      if ! env -i HOME="$HOME" USER="$USER" TERM=dumb /bin/zsh -lic 'command -v claude' </dev/null 2>/dev/null | grep -q /claude; then
+        printf '\nexport PATH="$HOME/.local/bin:$PATH" %s\n' "$WT_PATH_MARK" >> "$HOME/.zshrc" && added path
+      fi
+      say_app claude "$(claude --version | cut -d' ' -f1)"
+      app_ok ;;
+    login)
+      claude_ok || app_no unknown "no claude"
+      if ! signed_in; then
+        say_app ask claude       # Claude's page opens in the browser
+        claude auth login --claudeai </dev/null || true
+        signed_in || app_no cancelled "not signed in to Claude"
+      fi
+      app_ok ;;
+    connect)
+      IFS= read -r WT_JWT || true; IFS= read -r WT_USERNAME || true
+      [[ "$WT_USERNAME" =~ ^[a-z0-9.@_+-]+$ && "$WT_JWT" =~ ^[A-Za-z0-9._-]+$ ]] || app_no signed-out "no sign-in"
+      signed_in || app_no signed-out "claude"      # before wt-connect.sh: it looks for the wikiTaTa connection of the Claude account
+      wt_activate_seat </dev/null; WT_JWT=""
+      /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 || app_no server "seat sign-in"
+      added rules
+      get "${WT_BASE:-https://start.wikitata.com}/wt-connect.sh" "$t/wt-connect.sh"
+      WT_WIZARD=1 bash "$t/wt-connect.sh" "$WT_USERNAME" </dev/null || app_no unknown "wt-connect"
+      if ! claude mcp list </dev/null 2>/dev/null | grep -F 'https://mcp.wikitata.com/mcp' | grep -q Connected; then
+        say_app ask wikitata     # no wikiTaTa in this Claude account yet: its sign-in opens in the browser
+        claude mcp login wikitata </dev/null || app_no cancelled "wikiTaTa sign-in for Claude Code"
+      fi
+      app_ok ;;
+    hello)
+      # The tool's full name depends on how wikiTaTa is connected: the account's connector, or our own entry.
+      con="$(claude mcp list </dev/null 2>/dev/null | sed -n 's/^claude\.ai \(.*\): https:\/\/mcp\.wikitata\.com\/mcp.*/claude_ai_\1/p' | head -1 | tr -c 'A-Za-z0-9_\n-' _)"
+      cd "$HOME" && claude -p 'Hello. Start session.' --output-format stream-json --verbose --allowedTools "mcp__${con:-wikitata}__wt_session_start" </dev/null >"$t/hello" || app_no unknown "claude -p"
+      node -e '
+        const L=require("fs").readFileSync(process.argv[1],"utf8").split("\n").filter(Boolean).map(l=>{try{return JSON.parse(l)}catch{return {}}});
+        const ids=new Set(), parts=m=>Array.isArray(m?.message?.content)?m.message.content:[];
+        for(const m of L) for(const p of parts(m)) if(p.type==="tool_use"&&/wt_session_start$/.test(p.name)) ids.add(p.id);
+        const back=L.some(m=>parts(m).some(p=>p.type==="tool_result"&&ids.has(p.tool_use_id)&&!p.is_error));
+        const end=L.find(m=>m.type==="result"&&!m.is_error);
+        if(!back||!end?.result) process.exit(1);
+        process.stdout.write("wt:hello="+Buffer.from(end.result).toString("base64")+"\n");' "$t/hello" >&3 || app_no unknown "no answer through wikiTaTa"
+      app_ok ;;
+    remove)
+      [ -d "$WT_ADDED" ] || app_ok
+      if [ -f "$WT_ADDED/rules" ]; then app_no unknown "taking out the rules is not built yet"; fi
+      if [ -f "$WT_ADDED/path" ]; then sed -i '' "\|$WT_PATH_MARK\$|d" "$HOME/.zshrc" && rm "$WT_ADDED/path"; fi
+      if [ -f "$WT_ADDED/claude" ]; then rm -rf "$WT_BIN/claude" "$HOME/.local/share/claude" && rm "$WT_ADDED/claude"; fi
+      if [ -f "$WT_ADDED/jq" ]; then rm -f "$WT_BIN/jq" "$WT_ADDED/jq"; fi
+      if [ -f "$WT_ADDED/node" ]; then rm -rf "$WT_HOME/node" "$WT_BIN/node" && rm "$WT_ADDED/node"; fi
+      rm -f "$WT_ADDED/apple-tools"; rmdir "$WT_ADDED" 2>/dev/null
+      app_ok ;;
+    *) app_no unknown "no step $1" ;;
+  esac
+}
+if [ "${1:-}" = "--step" ]; then app_step "${2:-}"; fi
 
 # ── Open the landing page if no username provided (gate first) ───────────────
 if [ -z "${WT_USERNAME:-}" ] && [ -z "${1:-}" ]; then
@@ -87,44 +326,6 @@ printf '\n'
 echo -e "  ${BAR}"
 printf '\n'
 read -p "  Ready to begin? Press Enter... " _unused
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-# Y/N consent for anything this script downloads or installs (catMarvin, S1115). Default = no.
-ask_yn() {
-  local _yn
-  printf "  ${Y}${BD}%s${RST} [y/N]: " "$1"
-  read -r _yn </dev/tty
-  case "$_yn" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
-}
-
-step_header() {
-  STEP=$((STEP + 1))
-  clear
-  printf '\n\n\n'
-  echo -e "  ${BAR}"
-  echo -e "  ${BD}wikiTaTa Developer Setup${RST}                          ${D}step $STEP of $TOTAL${RST}"
-  echo -e "  ${BAR}"
-  printf '\n'
-  echo -e "  ${BD}${C}$1${RST}"
-  echo -e "  ${D}$2${RST}"
-  printf '\n'
-}
-
-ok()    { echo -e "  ${OK}  $1"; }
-fail()  { echo -e "  ${FAIL}  $1"; ERRORS=$((ERRORS + 1)); }
-warn()  { echo -e "  ${WARN}  $1"; }
-info()  { echo -e "  ${ARROW}  $1"; }
-dim()   { echo -e "  ${D}$1${RST}"; }
-blank() { echo ""; }
-
-wait_for_enter() {
-  blank
-  echo -e "  ${D}────────────────────────────────────────────────${RST}"
-  read -p "  Press Enter to continue... " _unused
-}
-
-has() { command -v "$1" >/dev/null 2>&1; }
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STEP 1: Xcode Command Line Tools
@@ -681,70 +882,6 @@ else
 fi
 
 
-# ── Seat sign-in (S1216, tasks af10e2bc / f2b13ddf) ─────────────────────────────
-# When the /i/<code> shim from my.wikitata.com/setup provided a lobby JWT (WT_JWT — the WorkOS sign-in), ONE activate
-# exchange registers the device + self-heal hash and returns this seat's CACP token. The token goes straight into the
-# login keychain as WT_CACP_TOKEN — the item every golden hook reads (it used to land under `wikitata-cacp`, which no
-# hook reads, so the seat looked tokenless). It is written with `security -i` fed on STDIN (printf is a shell builtin),
-# so it is never in any process's argv. The golden bootstrap then pulls the rest of this seat's secrets with it.
-SH_HASH=""; WT_DEVICE_ID=""; DEV_REGISTERED="false"; SH_REGISTERED="false"
-wt_activate_seat() {
-  if ! /usr/bin/security find-generic-password -a "$USER" -s wt-selfheal-token >/dev/null 2>&1; then
-    printf 'add-generic-password -U -a "%s" -s wt-selfheal-token -w "%s"\n' "$USER" "$(openssl rand -hex 32)" \
-      | /usr/bin/security -i >/dev/null 2>&1 && ok "Self-heal device token created (login keychain)" \
-      || warn "Keychain write failed — self-heal token pending"
-  fi
-  local tok
-  tok="$(/usr/bin/security find-generic-password -a "$USER" -s wt-selfheal-token -w 2>/dev/null || true)"
-  [ -n "$tok" ] && SH_HASH=$(printf '%s' "$tok" | shasum -a 256 | cut -d' ' -f1)
-  tok=""
-  if [ -z "${WT_JWT:-}" ]; then
-    if /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1; then
-      ok "Seat token already in the keychain (WT_CACP_TOKEN)"
-    else
-      warn "No sign-in token in this run — start from https://my.wikitata.com/setup to sign in, and this seat gets its token automatically"
-    fi
-    return 0
-  fi
-  local payload resp cacp
-  payload=$(WT_JWT="$WT_JWT" WT_USERNAME="$WT_USERNAME" SH_HASH="$SH_HASH" python3 -c '
-import json, os, socket
-print(json.dumps({
-  "mode": "setup",
-  "jwt": os.environ.get("WT_JWT", ""),
-  "username": os.environ.get("WT_USERNAME", ""),
-  "selfheal_token_hash": os.environ.get("SH_HASH", ""),
-  "hostname": socket.gethostname(),
-  "platform": "darwin",
-  "device_label": socket.gethostname().split(".")[0],
-}))' 2>/dev/null)
-  resp=$(printf '%s' "$payload" | curl -sf --max-time 25 \
-    -X POST "https://onoujmfhlrhvcqzjniei.supabase.co/functions/v1/activate" \
-    -H "Content-Type: application/json" --data-binary @- 2>/dev/null || true)
-  payload=""
-  if [ -z "$resp" ]; then
-    warn "Activation exchange unreachable — re-run setup from https://my.wikitata.com/setup to finish signing this seat in"
-    return 0
-  fi
-  WT_DEVICE_ID=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("device_id") or "")' 2>/dev/null || echo "")
-  DEV_REGISTERED=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("true" if d.get("device_registered") else "false")' 2>/dev/null || echo "false")
-  SH_REGISTERED=$(printf '%s' "$resp" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("true" if d.get("selfheal_registered") else "false")' 2>/dev/null || echo "false")
-  cacp=$(printf '%s' "$resp" | python3 -c 'import sys,json,re;t=json.load(sys.stdin).get("cacp_token") or "";print(t if re.fullmatch(r"[0-9a-f]{32,128}",t) else "")' 2>/dev/null || echo "")
-  resp=""
-  if [ -n "$cacp" ]; then
-    printf 'add-generic-password -U -a "%s" -s WT_CACP_TOKEN -l "wikiTaTa seat token" -w "%s"\n' "$USER" "$cacp" \
-      | /usr/bin/security -i >/dev/null 2>&1 \
-      && /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 \
-      && ok "Seat token stored (login keychain: WT_CACP_TOKEN)" \
-      || warn "Seat token keychain write failed — re-run setup from https://my.wikitata.com/setup"
-  else
-    warn "Seat token not delivered by the activation exchange — re-run setup from https://my.wikitata.com/setup"
-  fi
-  cacp=""
-  [ "$DEV_REGISTERED" = "true" ] && ok "Device registered with wikiTaTa ($WT_DEVICE_ID)"
-  [ "$SH_REGISTERED" = "true" ] && ok "Self-heal token hash registered server-side"
-  return 0
-}
 wt_activate_seat
 
 # ~/.claude/CLAUDE.md is no longer written here (S1190, task 0d5d37bd): the golden bundle renders it per
