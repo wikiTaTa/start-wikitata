@@ -323,6 +323,20 @@ printf '\n'
 step_app() { # connect gets the sign-in on standard input, like from the app
   if [ "$1" = connect ]; then printf '%s\n%s\n' "${WT_JWT:-}" "$WT_USERNAME" | ( app_step connect ); else ( app_step "$1" </dev/null ); fi
 }
+# Reads the step's lines while it runs, and says at once when a window waits for the person. The rest goes to the file $1. The step
+# itself stays in front: bash lets Ctrl-C reach only that part, never a part it runs behind.
+step_lines() {
+  local line; trap '' INT
+  while IFS= read -r line; do case "$line" in
+    wt:ask=apple)    echo -e "  ${ARROW}  ${BD}A window from Apple is open.${RST} It may be behind your other windows."
+                     echo "     Press Install there, then agree to Apple's terms if you accept them. Nothing goes on until you answer it." ;;
+    wt:ask=claude)   echo -e "  ${ARROW}  ${BD}Claude waits for you in your browser.${RST} Say yes on its page, with your Claude account." ;;
+    wt:ask=wikitata) echo -e "  ${ARROW}  ${BD}wikiTaTa waits for you in your browser.${RST} Say yes on its page." ;;
+    wt:*) printf '%s\n' "$line" >>"$1" ;;
+  esac; done
+}
+WT_LINES="$(mktemp "${TMPDIR:-/tmp}/wt-step.XXXXXX")" || { echo "  There is no room for temporary files on this Mac."; exit 1; }
+trap 'rm -f "$WT_LINES"' EXIT
 run_step() { # step, title
   local tries=0 line why detail state how
   STEP=$((STEP + 1)); printf '\n'
@@ -330,16 +344,11 @@ run_step() { # step, title
   while :; do
     why=""; detail=""; state=""
     trap ':' INT   # Ctrl-C ends the step, not the question after it
-    exec 4< <(step_app "$1")
-    while IFS= read -r line <&4; do case "$line" in
-      wt:ask=apple)    echo -e "  ${ARROW}  ${BD}A window from Apple is open.${RST} It may be behind your other windows."
-                       echo "     Press Install there, then agree to Apple's terms if you accept them. Nothing goes on until you answer it." ;;
-      wt:ask=claude)   echo -e "  ${ARROW}  ${BD}Claude waits for you in your browser.${RST} Say yes on its page, with your Claude account." ;;
-      wt:ask=wikitata) echo -e "  ${ARROW}  ${BD}wikiTaTa waits for you in your browser.${RST} Say yes on its page." ;;
+    : >"$WT_LINES"; step_app "$1" | step_lines "$WT_LINES"; trap - INT
+    while IFS= read -r line; do case "$line" in
       wt:why=*) why="${line#wt:why=}" ;; wt:detail=*) detail="${line#wt:detail=}" ;; wt:state=*) state="${line#wt:state=}" ;;
       wt:device=*) WT_DEVICE_ID="${line#wt:device=}"; DEV_REGISTERED=true ;; wt:selfheal=*) SH_REGISTERED=true ;;
-    esac; done
-    exec 4<&-; trap - INT
+    esac; done <"$WT_LINES"
     [ "$state" = ok ] && { ok "Done"; return 0; }
     tries=$((tries + 1)); how=failed; [ "$state" = cancelled ] && { how=cancelled; why=cancelled; }
     echo -e "  ${FAIL}  ${BD}Not done: $2${RST}"

@@ -124,7 +124,7 @@ function Add-Mark([string]$name, [string]$text = '') {
 function Update-Path { $env:Path = $ClaudeBin + ';' + [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine') }
 function Add-UserPath([string]$dir) {
   $p = [Environment]::GetEnvironmentVariable('Path','User')
-  if (-not (($p -split ';') -contains $dir)) { [Environment]::SetEnvironmentVariable('Path', ($dir + ';' + $p).TrimEnd(';'), 'User'); Add-Mark 'path' $dir }
+  if (-not (($p -split ';') -contains $dir)) { [Environment]::SetEnvironmentVariable('Path', $(if ($p) { "$dir;$p" } else { $dir }), 'User'); Add-Mark 'path' $dir }
 }
 function Get-Checked([string]$url, [string]$file, [string]$sha) {
   for ($i = 1; ; $i++) {
@@ -308,7 +308,7 @@ function Step-remove {
   if (& $has 'claude') { Remove-Item (Join-Path $ClaudeBin 'claude.exe'), (Join-Path $env:USERPROFILE '.local\share\claude') -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $AddedDir 'claude') }
   if (& $has 'path') {
     $ours = @(Get-Content (Join-Path $AddedDir 'path'))
-    [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';' | Where-Object { $_ -and $ours -notcontains $_ }) -join ';'), 'User')
+    [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';' | Where-Object { $ours -notcontains $_ }) -join ';'), 'User')
     Remove-Item (Join-Path $AddedDir 'path')
   }
   Remove-Item $ToolDir, $AddedDir -Recurse -Force -ErrorAction SilentlyContinue
