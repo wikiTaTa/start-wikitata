@@ -17,6 +17,22 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 
 set -uo pipefail
+export -n WT_JWT WT_ACTIVATION_TOKEN 2>/dev/null || true   # the sign-in stays in this shell: no program we start gets it in its environment
+WT_BASE="${WT_BASE:-https://start.wikitata.com}"
+
+# Nothing ends in silence (task 6ba010b2): the whole set-up below is one try. When a step that later steps need did not work it stops,
+# says why, and tries again in the SAME run, because a setup code works once. What is done already is passed over.
+until WT_AGAIN="$(curl -fsSL --max-time 30 "$WT_BASE/wt-again.sh")" && [ -n "$WT_AGAIN" ]; do
+  printf '\n  This computer could not reach wikiTaTa. Check the internet connection.\n  Press Enter to try again, q to stop: '
+  read -r _k </dev/tty || exit 1; [ "$_k" = q ] && exit 1
+done
+eval "$WT_AGAIN"; WT_AGAIN=""
+WT_STEP="$(mktemp "${TMPDIR:-/tmp}/wt-step.XXXXXX")" || { echo "  There is no room for temporary files on this computer." >&2; exit 1; }
+trap 'rm -f "$WT_STEP" "$WT_STEP".*' EXIT
+
+wt_try() (
+trap - EXIT; trap 'printf "cancelled\n%s\n" "$STEP_NAME" >"$WT_STEP"; exit 130' INT
+STEP_NAME="wikiTaTa set-up"
 
 # ── Globals ──────────────────────────────────────────────────────────────────
 WT_USERNAME="${WT_USERNAME:-}"
@@ -60,10 +76,11 @@ has()   { command -v "$1" >/dev/null 2>&1; }
 # A stop is never silent (Dec 17 2026): it says what failed and where the full output is, keeps a record on this
 # machine, and tells the person's wikiTaTa account which step failed (the onboard:status row), so the failure can be
 # seen and fixed without this terminal. A failure after the account link reaches it; one before it stays in the log.
+# die <words> [reason code of wt-again.sh]
 die()   {
+  printf '%s\n%s\n%s\n' "${2:-unknown}" "$STEP_NAME" "$(oneline "$1")" >"$WT_STEP"
   printf "\n  ${R}${BD}Setup stopped at step %s of %s: %s${RST}\n" "$STAGE" "$TOTAL" "$1" >&2
   printf "  ${D}What happened is saved in %s${RST}\n" "$WT_LOCAL_LOG" >&2
-  printf "  ${D}Fix the line above, then run the same command again from my.wikitata.com/setup (a fresh code).${RST}\n\n" >&2
   log_local "stage$STAGE" "fatal" "$(oneline "$1")"
   type wt_svc_upsert >/dev/null 2>&1 && wt_svc_upsert "onboard:status" "null" "$WT_CONFIG_DIR" "failed" "step $STAGE: $(oneline "$1")" 2>/dev/null
   exit 1
@@ -72,7 +89,7 @@ die()   {
 oneline() { printf '%s' "$1" | tr '\n\r\t' '   ' | tr -d '"\\' | cut -c1-300; }
 
 step_header() {
-  STAGE=$((STAGE + 1))
+  STAGE=$((STAGE + 1)); STEP_NAME="$1"
   clear
   printf "\n\n"
   printf "  ${D}══════════════════════════════════════════════════════════════${RST}\n"
@@ -82,7 +99,10 @@ step_header() {
   printf "  ${D}%s${RST}\n\n" "$2"
 }
 
+# A question already answered in this run is not asked again after Try again.
+asked() { grep -qxF -- "$1" "$WT_STEP.asked" 2>/dev/null; }
 confirm() {
+  asked "$1" && return 1; printf '%s\n' "$1" >>"$WT_STEP.asked"
   blank
   printf "  ${Y}${BD}%s${RST}\n" "${1:-Proceed?}"
   printf "  [yes / no]: "
@@ -182,6 +202,7 @@ if [ ! -s "$SELFHEAL_TOKEN_FILE" ]; then
 fi
 SELFHEAL_HASH=$(tr -d '\n' < "$SELFHEAL_TOKEN_FILE" | sha256sum | cut -d' ' -f1)
 
+if [ -f "$WT_STEP.activated" ]; then WT_DEVICE_ID="$(cat "$WT_STEP.activated")"; ok "Signed in to wikiTaTa already"; else
 # Exchange activation token → device_id + CACP token (one-time; token consumed on
 # success). S549: the response is the ONLY delivery of the CACP coordination token
 # (anon bootstrap RPC revoked) — capture it NOW or it is lost until a new invite.
@@ -197,16 +218,18 @@ else
 fi
 ACTIVATE_RESP=$(printf '{"%s":"%s","username":"%s","mode":"%s","selfheal_token_hash":"%s","hostname":"%s","platform":"linux","device_label":"%s"}' \
     "$_ACT_FIELD" "$_ACT_CRED" "${WT_USERNAME}" "$_ACT_MODE" "${SELFHEAL_HASH}" "${_HOSTNAME}" "${_HOSTNAME}" \
-  | curl -sf --max-time 25 \
+  | curl -s --max-time 25 -w '\n%{http_code}' \
   -X POST "${WT_SB_URL}/functions/v1/activate" \
   -H "Content-Type: application/json" --data-binary @- \
-  2>/dev/null) || die \
-  "Could not reach wikiTaTa activation server. Check your internet connection and try again."
+  2>/dev/null); _ACT_HTTP="${ACTIVATE_RESP##*$'\n'}"; ACTIVATE_RESP="${ACTIVATE_RESP%$'\n'*}"
+case "$_ACT_HTTP" in 2??) _ACT_WHY="" ;; 401|403) _ACT_WHY=signed-out ;; ''|000) _ACT_WHY=offline ;; *) _ACT_WHY=server ;; esac
+[ -z "$_ACT_WHY" ] || die \
+  "The sign-in could not be checked with wikiTaTa." "$_ACT_WHY"
 
 ACTIVATE_OK=$(printf '%s' "$ACTIVATE_RESP" | grep -o '"ok":true' || true)
 [ -n "$ACTIVATE_OK" ] || {
   ACTIVATE_ERR=$(printf '%s' "$ACTIVATE_RESP" | grep -oE '"error":"[^"]+"' | head -1)
-  die "Activation failed. ${ACTIVATE_ERR:-Open https://my.wikitata.com/setup and run the fresh command it gives you}"
+  die "Activation failed. ${ACTIVATE_ERR:-Open https://my.wikitata.com/setup and run the fresh command it gives you}" signed-out
 }
 
 # S1253: the exchange returns a PLACEHOLDER device_id when it could not register the device (a brand-new account has no
@@ -233,6 +256,9 @@ else
   log_local "stage0" "cacp_missing" ""
 fi
 ACTIVATE_RESP=""; _ACT_CRED=""
+
+printf '%s' "$WT_DEVICE_ID" >"$WT_STEP.activated"
+fi
 
 # Filesystem write probe — we record what we can and can't touch
 FS_HOME_WRITE=false; FS_USR_LOCAL=false; FS_OPT=false
@@ -293,20 +319,6 @@ sleep 0.5
 step_header "System Dependencies" \
   "git, curl, build tools — required by Node.js and Claude Code"
 
-install_pkg() {
-  local pkg="$1" check="${2:-$1}"
-  has "$check" && { ok "$pkg — already installed"; return 0; }
-  info "Installing $pkg..."
-  if [ "$PKG_MGR" = "apt" ]; then apt_install "$pkg"; has "$check" || fail "$pkg is still missing after the install — see $APT_LOG"; return 0; fi
-  if retry 3 2 $PKG_INSTALL "$pkg" >/dev/null 2>&1; then
-    has "$check" && ok "$pkg installed" || {
-      fail "$pkg install appeared to succeed but binary not found — check PATH"
-    }
-  else
-    fail "$pkg install failed. Try manually: $PKG_INSTALL $pkg"
-  fi
-}
-
 # apt (Dec 17 2026): a machine whose package list is older than the newest security update asks the mirror for a
 # version it no longer has (404), so the install must refresh the list first. Another update running (Software
 # Updater, unattended-upgrades on a fresh desktop) holds the package lock: wait for it instead of failing. On a failure
@@ -328,21 +340,21 @@ apt_install() {
   log_local "stage$STAGE" "apt_failed" "$(oneline "${why:-apt install $* failed}")"
 }
 
-case "$PKG_MGR" in
-  apt)     apt_install build-essential curl git ;;
-  dnf)     $PKG_INSTALL "@development-tools" curl git >/dev/null 2>&1 && ok "dev-tools + curl + git" || fail "dnf install failed" ;;
-  pacman)  $PKG_INSTALL base-devel curl git >/dev/null 2>&1 && ok "base-devel + curl + git" || fail "pacman install failed" ;;
-  zypper)  $PKG_INSTALL -t pattern devel_basis curl git >/dev/null 2>&1 && ok "devel_basis + curl + git" || fail "zypper install failed" ;;
-esac
-
-# Hook tools (S1314, task 147badf1): the starter kit's safety hooks are shell scripts that read JSON with jq and
-# python3. A stock Ubuntu has no jq, so two hooks were dead (cacp-poll crashed, forbidden-asks never blocked) and the
-# system check ended "Starter kit — not complete". The same gap on Windows is onboard-windows.ps1 Stage 4b.
-install_pkg jq
-if [ "$PKG_MGR" = "pacman" ]; then install_pkg python python3; else install_pkg python3; fi
-
-has git  || die "git not found after install — run: $PKG_INSTALL git"
-has curl || die "curl not found after install — run: $PKG_INSTALL curl"
+# Only what is missing (Dec 30 2026): a computer that has it all is asked for no password. jq and python3 are read by the starter
+# kit's safety checks (S1314, task 147badf1), so without them the set-up stops here instead of ending with dead checks.
+MISSING=()
+for _t in git curl jq python3; do has "$_t" || { [ "$PKG_MGR/$_t" = pacman/python3 ] && _t=python; MISSING+=("$_t"); }; done
+if [ "${#MISSING[@]}" -gt 0 ]; then
+  if ! sudo -n true 2>/dev/null; then
+    info "Linux asks for a password now: the one of this computer's user \"$(id -un)\", the one you sign in with."
+    dim "It is for installing ${MISSING[*]} from your Linux system's own store. wikiTaTa does not see or keep it."
+    sudo -v || die "Not installed: ${MISSING[*]}" password
+  fi
+  if [ "$PKG_MGR" = apt ]; then apt_install "${MISSING[@]}"
+  else mkdir -p "$WT_CONFIG_DIR"; info "Installing ${MISSING[*]}..."; retry 3 2 $PKG_INSTALL "${MISSING[@]}" >"$APT_LOG" 2>&1 || fail "Could not install ${MISSING[*]} (see $APT_LOG)"; fi
+fi
+online() { curl -fsS -m 10 -o /dev/null "$WT_BASE/wt-again.sh" 2>/dev/null && echo unknown || echo offline; }
+for _t in git curl jq python3; do has "$_t" || die "$_t is still missing (see $APT_LOG)" "$(online)"; done
 ok "git $(git --version | cut -d' ' -f3)"
 ok "curl $(curl --version | head -1 | cut -d' ' -f2)"
 
@@ -397,6 +409,8 @@ fi
 # ═══════════════════════════════════════════════════════════════════════════════
 step_header "wikiTaTa browser helper (optional)" \
   "A small Chrome extension that opens wikiTaTa links in the app, or in one wikiTaTa tab"
+if asked helper; then info "Passed over: it was answered before"; else
+echo helper >>"$WT_STEP.asked"
 _HELPER_SH="$(curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/browser-helper.sh" 2>/dev/null || true)"
 if [ -z "$_HELPER_SH" ]; then
   warn "Couldn't download the browser helper installer — add it later: bash <(curl -fsSL https://start.wikitata.com/browser-helper.sh)"
@@ -410,6 +424,7 @@ else
   esac
 fi
 _HELPER_SH=""
+fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STAGE 3 — Node.js via nvm
@@ -427,7 +442,7 @@ install_nvm() {
     [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
     has nvm && ok "nvm installed" || die "nvm installed but not loadable — open a new terminal and re-run"
   else
-    die "nvm install failed after 3 attempts. Check: curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash"
+    die "Node could not be downloaded" "$(online)"
   fi
 }
 
@@ -447,7 +462,7 @@ else
   info "Installing Node.js v${WT_NODE_VERSION} LTS..."
   nvm install "$WT_NODE_VERSION" && nvm alias default "$WT_NODE_VERSION" \
     && ok "Node.js $(node -v)" \
-    || die "nvm install v${WT_NODE_VERSION} failed. Try: nvm install $WT_NODE_VERSION"
+    || die "Node could not be installed" "$(online)"
 fi
 
 NODE_PATH="$(command -v node)"
@@ -470,7 +485,7 @@ else
   if retry 3 5 npm install -g @anthropic-ai/claude-code --quiet 2>/dev/null; then
     has claude && ok "Claude Code installed" || die "Claude Code not found after install — check npm global path"
   else
-    die "Claude Code install failed after 3 retries. Try: npm install -g @anthropic-ai/claude-code"
+    die "Claude Code could not be installed" "$(online)"
   fi
 fi
 
@@ -571,12 +586,10 @@ if retry 3 5 curl -fsSL --max-time 30 "$WT_BASE/wt-connect.sh" -o "$WT_CONNECT" 
     ok "wikiTaTa MCP + golden bundle installed (status=parity)"
     log_local "stage7" "wt_connect" "ok"
   else
-    warn "wt-connect.sh reported a problem (see FAIL lines above) — re-run: bash $WT_CONNECT $WT_USERNAME"
-    log_local "stage7" "wt_connect" "fail"
+    die "wikiTaTa's rules and checks are not complete (see the FAIL lines above)" "$(online)"
   fi
 else
-  fail "Could not fetch $WT_BASE/wt-connect.sh — re-run: curl -fsSL $WT_BASE/wt-connect.sh | bash -s $WT_USERNAME"
-  log_local "stage7" "wt_connect" "fetch_fail"
+  die "wikiTaTa's rules and checks could not be downloaded" offline
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -757,12 +770,7 @@ done
 
 if [ -z "$VERIFY_RESP" ]; then
   log_local "stage10" "verify_unreachable" "$WT_MCP_BASE"
-  blank
-  fail "NOT VERIFIED — could not reach the wikiTaTa MCP server after 3 attempts."
-  info "Remedy: check your internet connection, then re-run just the check:"
-  dim "  curl \"$VERIFY_URL\""
-  info "Help: re-run the one-liner from start.wikitata.com/onboard, or contact support"
-  exit 1
+  die "wikiTaTa could not be reached for the last check" offline
 fi
 
 if printf '%s' "$VERIFY_RESP" | grep -q '"ok":true'; then
@@ -781,9 +789,7 @@ else
   log_local "stage10" "verify_fail" "${VERIFY_ERR:-unknown_error}"
   blank
   fail "NOT VERIFIED — failed gate: ${VERIFY_ERR:-unknown_error}"
-  info "Remedy: ${VERIFY_REMEDY:-Re-run the personalized one-liner from start.wikitata.com/onboard}"
-  info "Help: request a new activation link at start.wikitata.com/request-token, or contact support"
-  exit 1
+  die "The last check said: ${VERIFY_REMEDY:-${VERIFY_ERR:-unknown error}}" server
 fi
 fi
 
@@ -827,3 +833,21 @@ fi
 dim "All install events logged to $WT_LOCAL_LOG"
 [ -n "$WT_DEVICE_ID" ] && dim "Device registered in wikiTaTa — visible in Settings → Devices"
 blank
+)
+
+tries=0
+while :; do
+  : >"$WT_STEP"; why=""; step=""; detail=""
+  trap ':' INT   # Ctrl-C ends the step, not the question after it
+  wt_try; rc=$?; trap - INT
+  [ $rc -eq 0 ] && exit 0
+  tries=$((tries + 1)); how=failed; { read -r why; read -r step; read -r detail; } <"$WT_STEP" || true
+  [ "$why" = cancelled ] && how=cancelled
+  printf '\n  Not done: %s\n' "${step:-the set-up}" >&2
+  if [ "$why" = signed-out ]; then
+    printf '  The sign-in of this run is no longer valid. What is done stays done.\n  Open https://my.wikitata.com/setup and run the new line there. It goes on from this step.\n' >&2; exit 1
+  fi
+  printf '  %s\n' "$(wt_why "${why:-unknown}")" >&2
+  wt_again "${step:-the set-up}" "${why:-unknown}" "$detail" "$tries" "$how" || {
+    printf '\n  Stopped at: %s. What is done stays done.\n  To go on later: open https://my.wikitata.com/setup and run the line there. It goes on from this step.\n' "${step:-the set-up}" >&2; exit 1; }
+done

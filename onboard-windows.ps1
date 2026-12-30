@@ -7,8 +7,15 @@
  $env:APPDATA\wikitata\install.jsonl AND best-effort upsert to user_service_configs.
  Secrets: WT_JWT + the self-heal device token are stored DPAPI-protected; they are
  never echoed and never logged (names/lengths only).
+ The wikiTaTa app runs the same steps without a window of its own:
+   powershell -NoProfile -ExecutionPolicy Bypass -File onboard-windows.ps1 -Step look|tools|claude|login|connect|hello|remove
+ It asks nothing and needs no administrator. Answers are `wt:key=value` lines, the same ones setup.sh gives on a Mac.
 #>
+param([string]$Step)
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'   # PowerShell 5.1 downloads many times slower while it draws its bar
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 # S1314 (task d1693cca): a clean Windows 11 has execution policy Restricted, so npm.ps1 and other .ps1 shims refuse to
 # load ("running scripts is disabled on this system"). This run only: Process scope ends with this window, needs no
 # admin and changes nothing on the machine.
@@ -25,8 +32,11 @@ $WtTenantUrlDefault = 'https://qfvnynyjeydxchtrwznk.supabase.co'
 $WtTenantKeyDefault = 'sb_publishable_xizlPDZaiw3dusGhPqul3A_28vmrpfu'
 if ($env:WT_TENANT_URL -and $env:WT_SB_ANON_KEY) { $WT_SB_URL = $env:WT_TENANT_URL; $WT_SB_ANON_KEY = $env:WT_SB_ANON_KEY }
 else { $WT_SB_URL = $WtTenantUrlDefault; $WT_SB_ANON_KEY = $WtTenantKeyDefault }
-$WT_USERNAME    = $env:WT_USERNAME
-$WT_JWT         = $env:WT_JWT
+# The sign-in is taken out of the environment at once, so no program started here gets it. It stays in this window only: after Ctrl-C
+# the same window can go on without a new line.
+if ($env:WT_USERNAME) { $WT_USERNAME = $env:WT_USERNAME }
+if ($env:WT_JWT) { $WT_JWT = $env:WT_JWT; Remove-Item Env:WT_JWT }
+$WtBase = if ($env:WT_BASE) { $env:WT_BASE } else { 'https://start.wikitata.com' }
 $CfgDir   = Join-Path $env:APPDATA 'wikitata'
 $DataDir  = Join-Path $env:PROGRAMDATA 'wikitata'
 $LogFile  = Join-Path $CfgDir 'install.jsonl'
@@ -78,58 +88,322 @@ function ProtectToFile([string]$plain, [string]$file, [System.Security.Cryptogra
   [IO.File]::WriteAllBytes($file, $bytes)
 }
 
-# ── Opening brief ─────────────────────────────────────────────────────────────
-Write-Host ""
-Write-Host "  ================================================================" -ForegroundColor DarkGray
-Write-Host "  wikiTaTa Developer Setup — What this installs and why" -ForegroundColor White
-Write-Host "  ================================================================" -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "  → Installs the tools Claude Code depends on" -ForegroundColor Cyan
-Write-Host "    Node.js and git are the runtime foundation. Claude Code and the" -ForegroundColor DarkGray
-Write-Host "    wikiTaTa MCP server both run on Node.js." -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "  → Connects Claude to the hosted wikiTaTa MCP (mcp.wikitata.com)" -ForegroundColor Cyan
-Write-Host "    The MCP bridges Claude to your workspace. Without it," -ForegroundColor DarkGray
-Write-Host "    Claude is a generic AI — not your AI. Nothing MCP-related runs locally." -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "  → Stores your credentials securely (DPAPI, never plaintext)" -ForegroundColor Cyan
-Write-Host "    Your JWT is encrypted to your Windows account — only this machine" -ForegroundColor DarkGray
-Write-Host "    can read it. No passwords exposed in environment variables." -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "  → Registers this device and sets up self-monitoring" -ForegroundColor Cyan
-Write-Host "    Self-heal detects connection problems and fixes them automatically." -ForegroundColor DarkGray
-Write-Host "    Device registration links this machine to your workspace." -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "  Every stage checks before installing. Safe to re-run." -ForegroundColor DarkGray
-Write-Host "  Fresh machine: about 5 minutes." -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "  ================================================================" -ForegroundColor DarkGray
-Write-Host ""
-Read-Host "  Ready to begin? Press Enter"
+# ══════════════════════════════════════════════════════════════════════════════
+# THE STEPS. One copy for the app (-Step) and for this window. Each one looks first and leaves alone what is there. A step that does not
+# work calls Stop-Step with one of the app's step-help reasons; nothing after it runs. Everything goes into the person's own folders, so
+# Windows asks for no administrator. What was added is noted in %LOCALAPPDATA%\wikitata\added, and `remove` takes out only that.
+# ══════════════════════════════════════════════════════════════════════════════
+$WtHome  = Join-Path $env:LOCALAPPDATA 'wikitata'
+$ToolDir = Join-Path $WtHome 'tools'
+$AddedDir = Join-Path $WtHome 'added'
+$ClaudeBin = Join-Path $env:USERPROFILE '.local\bin'
+$ClaudeDir = Join-Path $env:USERPROFILE '.claude'
+$WtMcpUrl = 'https://mcp.wikitata.com/mcp'
+$ConnectorRe = '(?m)^claude\.ai [^:]+: https://mcp\.wikitata\.com/mcp'
+$SelfHealTokenFile = Join-Path $DataDir 'selfheal-token.dpapi'
+$DeviceId = ''; $SelfHealRegistered = $false; $SelfHealHash = ''
+$NodeZip = @('https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip', '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc')
+$GitExe  = @('https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe', '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391')
+$JqExe   = @('https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-windows-amd64.exe', '23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334')
+$PyZip   = @('https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip', '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38')
 
-# ── STAGE 0 — Identity & prerequisites ────────────────────────────────────────
-Banner 'STAGE 0 — Identity & Prerequisites' 'Verifying credentials and environment'
-Why 'Your username and JWT come pre-filled from my.wikitata.com/setup. They tell'
-Why 'each stage who you are and authorize the database calls that follow.'
-if (-not $WT_USERNAME) { throw 'WT_USERNAME env var is required (set it per the start.wikitata.com instructions)' }
-if (-not $WT_JWT)      { Warn2 'WT_JWT missing — DB logging, device registration and self-heal will be skipped' }
-if (-not $WT_SB_ANON_KEY) { Warn2 'WT_SB_ANON_KEY missing — REST calls disabled' }
-# The sign-in itself is checked by the activation exchange (Stage 7a), the same one exchange onboard-linux.sh uses.
-# (S1314: the old REST probe here asked onoujm to accept the /setup sign-in token directly; it never does, so every
-# clean run printed a 401 WARN and counted an issue.)
-LogLocal 'stage0' 'ok' "user:$WT_USERNAME jwt_len:$($WT_JWT.Length)"
+function Stop-Step([string]$why, [string]$detail = '') { $e = New-Object System.Exception "$detail"; $e.Data['why'] = $why; throw $e }
+function Say-App([string]$k, [string]$v) {
+  if ($Step) { [Console]::Out.WriteLine("wt:$k=$v"); return }
+  if ($k -eq 'ask') {
+    $who = if ($v -eq 'claude') { 'Claude' } else { 'wikiTaTa' }
+    Write-Host "  → $who waits for you in your browser. Say yes on its page. It may be behind this window." -ForegroundColor Cyan
+  }
+}
+function Add-Mark([string]$name, [string]$text = '') {
+  New-Item -ItemType Directory -Force -Path $AddedDir | Out-Null
+  $f = Join-Path $AddedDir $name
+  if ($text) { if (-not ((Test-Path $f) -and (@(Get-Content $f) -contains $text))) { Add-Content -Path $f -Value $text } }
+  elseif (-not (Test-Path $f)) { Set-Content -Path $f -Value (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+}
+function Update-Path { $env:Path = $ClaudeBin + ';' + [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine') }
+function Add-UserPath([string]$dir) {
+  $p = [Environment]::GetEnvironmentVariable('Path','User')
+  if (-not (($p -split ';') -contains $dir)) { [Environment]::SetEnvironmentVariable('Path', ($dir + ';' + $p).TrimEnd(';'), 'User'); Add-Mark 'path' $dir }
+}
+function Get-Checked([string]$url, [string]$file, [string]$sha) {
+  for ($i = 1; ; $i++) {
+    try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -TimeoutSec 900; break }
+    catch {
+      $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+      if ($_.Exception.Message -match 'space on the disk') { Stop-Step 'space' $url }
+      if ($i -ge 3) { Stop-Step $(if ($code) { 'server' } else { 'offline' }) "$url $code" }
+      Start-Sleep -Seconds (2 * $i)
+    }
+  }
+  if ($sha -and (Get-FileHash -Algorithm SHA256 -Path $file).Hash -ne $sha) { Remove-Item $file -Force; Stop-Step 'changed' "checksum $url" }
+}
+function Use-Temp([scriptblock]$body) {
+  $t = Join-Path ([IO.Path]::GetTempPath()) ('wt-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $t | Out-Null
+  try { & $body $t } finally { Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue }
+}
+# Unpacked beside its place first, so a stop half way never leaves half a tool there.
+function Set-Tool([string]$name, [scriptblock]$unpack) {
+  $to = Join-Path $ToolDir $name; $new = "$to.new"
+  Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path $new | Out-Null
+  & $unpack $new
+  Remove-Item $to -Recurse -Force -ErrorAction SilentlyContinue
+  Move-Item $new $to
+  Add-Mark $name
+}
+$Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+function Test-App([string]$name) { $c = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1; [bool]($c -and $c.CommandType -eq 'Application') }
+function Test-NodeOk { (Test-App 'node') -and ("$(Invoke-Native { node -p 'process.versions.node' })" -match '^(\d+)' -and [int]$Matches[1] -ge 20) }
+function Test-PyOk { ("$(Invoke-Native { python --version })" -match '^Python 3') -or (Test-Path (Join-Path $ToolDir 'python\python.exe')) }
+function Test-ClaudeOk { (Test-App 'claude') -and ("$(Invoke-Native { claude --version })" -match '^\d') }
+function Test-SignedIn { "$(Invoke-Native { claude auth status } | Out-String)" -match '"loggedIn":\s*true' }
+function Test-Seat { Test-Path (Join-Path $CfgDir 'wt-cacp.dpapi') }
 
-# ── STAGE 1 — Platform detect ─────────────────────────────────────────────────
-Banner 'STAGE 1 — Platform' 'Windows version + package manager'
-Why 'Confirms your Windows version and whether winget is available. winget is the'
-Why 'preferred installer — if missing, some steps fall back to manual prompts.'
-$os = Get-CimInstance Win32_OperatingSystem
-Ok "$($os.Caption) (build $($os.BuildNumber)) · PowerShell $($PSVersionTable.PSVersion)"
-$HasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
-if ($HasWinget) { Ok 'winget available' } else { Warn2 'winget not found — installs fall back to manual prompts' }
-LogLocal 'stage1' 'ok' "build:$($os.BuildNumber) winget:$HasWinget"
-WtSvcUpsert 'onboard:platform' $null $env:COMPUTERNAME 'active' "windows build $($os.BuildNumber)"
+function Step-look {
+  Say-App 'git' $(if (Test-App 'git') { 'yes' } else { 'no' })
+  Say-App 'node' $(if (Test-NodeOk) { 'yes' } else { 'no' })
+  $c = Test-ClaudeOk
+  Say-App 'claude' $(if ($c) { "$(Invoke-Native { claude --version })".Split(' ')[0] } else { 'no' })
+  Say-App 'login' $(if ($c -and (Test-SignedIn)) { 'yes' } else { 'no' })
+  $user = Join-Path $ClaudeDir 'hooks\.cacp-user'; $set = Join-Path $ClaudeDir 'settings.json'
+  Say-App 'rules' $(if ((Test-Path (Join-Path $ClaudeDir 'CLAUDE.md')) -and (Test-Path $user) -and (Test-Path $set) -and (Select-String -Quiet -SimpleMatch 'wt-golden-bootstrap' $set)) { 'yes' } else { 'no' })
+  Say-App 'user' $(if (Test-Path $user) { "$(Get-Content $user -TotalCount 1)" } else { '' })
+  Get-ChildItem $AddedDir -File -ErrorAction SilentlyContinue | ForEach-Object { Say-App "added.$($_.Name)" (@(Get-Content $_.FullName) -join '|') }
+}
+function Step-tools {
+  New-Item -ItemType Directory -Force -Path $ToolDir, $ClaudeBin | Out-Null
+  Add-UserPath $ClaudeBin
+  Use-Temp { param($t)
+    if (-not (Test-App 'git')) {
+      Get-Checked $GitExe[0] "$t\git.exe" $GitExe[1]
+      Set-Tool 'git' { param($d) $x = Start-Process -FilePath "$t\git.exe" -ArgumentList '-y', "-o`"$d`"" -WindowStyle Hidden -Wait -PassThru; if ($x.ExitCode -ne 0 -or -not (Test-Path "$d\cmd\git.exe")) { Stop-Step 'space' "git $($x.ExitCode)" } }
+      Add-UserPath (Join-Path $ToolDir 'git\cmd')
+    }
+    if (-not (Test-NodeOk)) {
+      Get-Checked $NodeZip[0] "$t\node.zip" $NodeZip[1]
+      Set-Tool 'node' { param($d) & $Tar -xf "$t\node.zip" -C $d --strip-components 1; if ($LASTEXITCODE -ne 0) { Stop-Step 'space' 'node' } }
+      Add-UserPath (Join-Path $ToolDir 'node')
+    }
+    if (-not (Test-App 'jq')) {
+      Get-Checked $JqExe[0] "$t\jq.exe" $JqExe[1]; Copy-Item "$t\jq.exe" (Join-Path $ClaudeBin 'jq.exe') -Force; Add-Mark 'jq'
+    }
+    if (-not (Test-PyOk)) {
+      Get-Checked $PyZip[0] "$t\py.zip" $PyZip[1]
+      Set-Tool 'python' { param($d) & $Tar -xf "$t\py.zip" -C $d; if ($LASTEXITCODE -ne 0) { Stop-Step 'space' 'python' } }
+    }
+  }
+  # The safety checks are shell scripts that call `python3` (Claude Code runs them in Git Bash); Windows has it under no such name.
+  $shim = Join-Path $ClaudeBin 'python3'; $own = Join-Path $ToolDir 'python\python.exe'
+  if (-not (Test-Path $shim)) {
+    $run = if (Test-Path $own) { '"' + $own.Replace('\', '/') + '"' } else { 'python' }
+    [IO.File]::WriteAllText($shim, "#!/bin/sh`nexec $run `"`$@`"`n"); Add-Mark 'python3'
+  }
+  Update-Path
+  if (-not (Test-App 'git')) { Stop-Step 'unknown' 'git does not start' }
+  if (-not (Test-NodeOk)) { Stop-Step 'unknown' 'node does not start' }
+}
+function Step-claude {
+  if (-not (Test-ClaudeOk)) {
+    Use-Temp { param($t)
+      Get-Checked 'https://claude.ai/install.ps1' "$t\install.ps1" ''
+      # In its own PowerShell: their script ends with `exit`, which would end this one too.
+      & powershell -NoProfile -ExecutionPolicy Bypass -File "$t\install.ps1" | Out-Host
+      if ($LASTEXITCODE -ne 0) { Get-Checked 'https://downloads.claude.ai/claude-code-releases/latest' "$t\latest" ''; Stop-Step 'unknown' "Anthropic's installer $LASTEXITCODE" }
+    }
+    Add-Mark 'claude'; Add-UserPath $ClaudeBin; Update-Path
+    # Anthropic's own signature, or it is not used.
+    $sig = Get-AuthenticodeSignature (Join-Path $ClaudeBin 'claude.exe')
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O="?Anthropic') { Stop-Step 'refused' "signature $($sig.Status)" }
+    if (-not (Test-ClaudeOk)) { Stop-Step 'unknown' 'claude does not start' }
+  }
+  Say-App 'claude' "$(Invoke-Native { claude --version })".Split(' ')[0]
+}
+function Step-login {
+  if (-not (Test-ClaudeOk)) { Stop-Step 'unknown' 'no claude' }
+  if (Test-SignedIn) { return }
+  Say-App 'ask' 'claude'
+  $null | & claude auth login --claudeai | Out-Host
+  if (-not (Test-SignedIn)) { Stop-Step 'cancelled' 'not signed in to Claude' }
+}
+# The one exchange that signs this computer in to wikiTaTa: the seat token (DPAPI, this Windows user only) and the device.
+function Enter-Seat {
+  try {
+    New-Item -ItemType Directory -Force -Path $DataDir, $CfgDir | Out-Null
+    if (-not (Test-Path $SelfHealTokenFile)) {
+      $rng = [byte[]]::new(32); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rng)
+      $plain = -join ($rng | ForEach-Object { $_.ToString('x2') })
+      ProtectToFile $plain $SelfHealTokenFile ([System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+    } else { $plain = [Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($SelfHealTokenFile), $null, 'LocalMachine')) }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $script:SelfHealHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($plain)) | ForEach-Object { $_.ToString('x2') })
+    $plain = $null
+  } catch { LogLocal 'connect' 'selfheal_token' $_.Exception.Message }
+  $body = @{ mode = 'setup'; jwt = $WT_JWT; username = $WT_USERNAME; selfheal_token_hash = $script:SelfHealHash; hostname = $env:COMPUTERNAME; platform = 'windows'; device_label = "Windows — $env:COMPUTERNAME" } | ConvertTo-Json
+  $at = if ($env:WT_ACTIVATE_URL) { $env:WT_ACTIVATE_URL } else { 'https://onoujmfhlrhvcqzjniei.supabase.co/functions/v1/activate' }
+  try { $act = Invoke-RestMethod -Method Post -Uri $at -TimeoutSec 25 -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) }
+  catch {
+    $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+    Stop-Step $(if ($code -in 401, 403) { 'signed-out' } elseif ($code) { 'server' } else { 'offline' }) "sign-in $code"
+  }
+  if (-not ($act.ok -and "$($act.cacp_token)" -match '^[0-9a-f]{32,128}$')) { Stop-Step 'server' 'seat sign-in' }
+  ProtectToFile "$($act.cacp_token)" (Join-Path $CfgDir 'wt-cacp.dpapi') ([System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+  if ($act.selfheal_registered) { $script:SelfHealRegistered = $true; Say-App 'selfheal' 'yes' }
+  if ($act.device_registered) { $script:DeviceId = "$($act.device_id)"; Say-App 'device' $script:DeviceId }
+  LogLocal 'connect' 'seat' "device:$($script:DeviceId)"
+}
+function Step-connect {
+  if ("$WT_USERNAME" -notmatch '^[a-z0-9.@_+-]+$' -or "$WT_JWT" -notmatch '^[A-Za-z0-9._-]*$') { Stop-Step 'signed-out' 'no sign-in' }
+  if (-not (Test-SignedIn)) { Stop-Step 'signed-out' 'claude' }   # first: the connection below is looked for in that Claude account
+  if ($WT_JWT) { Enter-Seat } elseif (-not (Test-Seat)) { Stop-Step 'signed-out' 'no sign-in' }
+  Add-Mark 'rules'
+  # One wikiTaTa per computer (S1253): the account's own connector, else our entry. Same rule as wt-connect.sh.
+  $list = Invoke-Native { claude mcp list } | Out-String; $cur = Invoke-Native { claude mcp get wikitata } | Out-String
+  if ($list -match $ConnectorRe) {
+    if ($cur -match [regex]::Escape($WtMcpUrl) -and $list -match ($ConnectorRe + '.*Connected')) { Invoke-Native { claude mcp remove wikitata -s user } | Out-Null }
+  } elseif ($cur -notmatch [regex]::Escape($WtMcpUrl)) {
+    if ($cur.Trim()) { Invoke-Native { claude mcp remove wikitata -s user } | Out-Null }
+    Invoke-Native { claude mcp add --scope user --transport http wikitata $WtMcpUrl } | Out-Null
+    if ($LASTEXITCODE -ne 0) { Stop-Step 'unknown' 'claude mcp add' }
+  }
+  # The one seed every installer runs (S1216, task 03860769): rules, checks and settings, signed; it ends with 0 only when all is in place.
+  Use-Temp { param($t)
+    Get-Checked "$WtBase/install-golden-bootstrap.mjs" "$t\seed.mjs" ''
+    $env:WT_ACTOR = $WT_USERNAME; $env:WT_USER = $WT_USERNAME
+    Remove-Item Env:WT_SB_KEY, Env:WT_SB_URL -ErrorAction SilentlyContinue
+    & node "$t\seed.mjs" | Out-Host
+    if ($LASTEXITCODE -ne 0) { Stop-Step 'unknown' "seed $LASTEXITCODE" }
+  }
+  if ((Invoke-Native { claude mcp list } | Out-String) -notmatch 'https://mcp\.wikitata\.com/mcp.*Connected') {
+    Say-App 'ask' 'wikitata'
+    $null | & claude mcp login wikitata | Out-Host
+    if ($LASTEXITCODE -ne 0) { Stop-Step 'cancelled' 'wikiTaTa sign-in for Claude Code' }
+  }
+}
+function Step-hello {
+  $con = if ((Invoke-Native { claude mcp list } | Out-String) -match '(?m)^claude\.ai ([^:]+): https://mcp\.wikitata\.com/mcp') { 'claude_ai_' + ($Matches[1] -replace '[^A-Za-z0-9_-]', '_') } else { 'wikitata' }
+  Push-Location $env:USERPROFILE
+  try { $lines = @($null | & claude -p 'Hello. Please start wikiTaTa, and wait for it if it is still connecting.' --output-format stream-json --verbose --allowedTools "mcp__${con}__wt_session_start"); $rc = $LASTEXITCODE } finally { Pop-Location }
+  if ($rc -ne 0) { Stop-Step 'unknown' "claude -p $rc" }
+  $ids = @(); $back = $false; $text = ''
+  foreach ($l in $lines) {
+    try { $m = $l | ConvertFrom-Json } catch { continue }
+    foreach ($c in @($m.message.content)) {
+      if ($c.type -eq 'tool_use' -and $c.name -match 'wt_session_start$') { $ids += $c.id }
+      if ($c.type -eq 'tool_result' -and $ids -contains $c.tool_use_id -and -not $c.is_error) { $back = $true }
+    }
+    if ($m.type -eq 'result' -and -not $m.is_error) { $text = "$($m.result)" }
+  }
+  if (-not $back -or -not $text) { Stop-Step 'unknown' 'no answer through wikiTaTa' }
+  Say-App 'hello' ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)))
+}
+function Step-remove {
+  if (-not (Test-Path $AddedDir)) { return }
+  $has = { param($n) Test-Path (Join-Path $AddedDir $n) }
+  if (& $has 'rules') { Stop-Step 'unknown' 'taking out the rules is not built yet' }
+  foreach ($n in 'git', 'node', 'python') { if (& $has $n) { Remove-Item (Join-Path $ToolDir $n) -Recurse -Force; Remove-Item (Join-Path $AddedDir $n) } }
+  if (& $has 'jq') { Remove-Item (Join-Path $ClaudeBin 'jq.exe') -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $AddedDir 'jq') }
+  if (& $has 'python3') { Remove-Item (Join-Path $ClaudeBin 'python3') -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $AddedDir 'python3') }
+  if (& $has 'claude') { Remove-Item (Join-Path $ClaudeBin 'claude.exe'), (Join-Path $env:USERPROFILE '.local\share\claude') -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $AddedDir 'claude') }
+  if (& $has 'path') {
+    $ours = @(Get-Content (Join-Path $AddedDir 'path'))
+    [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';' | Where-Object { $_ -and $ours -notcontains $_ }) -join ';'), 'User')
+    Remove-Item (Join-Path $AddedDir 'path')
+  }
+  Remove-Item $ToolDir, $AddedDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+# Runs one step to its end: @{ ok; why; detail }.
+function Invoke-Step([string]$name) {
+  Update-Path
+  LogLocal $name 'start'
+  try { & "Step-$name" | Out-Host; LogLocal $name 'ok'; return @{ ok = $true } }
+  catch {
+    $x = $_.Exception; $why = $x.Data['why']
+    if (-not $why) { $why = if ($x -is [UnauthorizedAccessException]) { 'permission' } elseif ($x.Message -match 'space on the disk') { 'space' } else { 'unknown' } }
+    LogLocal $name $why $x.Message
+    return @{ ok = $false; why = $why; detail = $x.Message }
+  }
+}
 
+if ($Step) {
+  if ($Step -notin 'look', 'tools', 'claude', 'login', 'connect', 'hello', 'remove') { Say-App 'why' 'unknown'; Say-App 'detail' "no step $Step"; Say-App 'state' 'failed'; exit 1 }
+  if ($Step -eq 'connect') { $WT_JWT = "$([Console]::In.ReadLine())"; $WT_USERNAME = "$([Console]::In.ReadLine())" }   # standard input: never argv, never the environment
+  $done = Invoke-Step $Step
+  if ($done.ok) { Say-App 'state' 'ok'; exit 0 }
+  Say-App 'why' $done.why; Say-App 'detail' ("$($done.detail)" -replace '\s+', ' ')
+  if ($done.why -eq 'cancelled') { Say-App 'state' 'cancelled'; exit 3 }
+  Say-App 'state' 'failed'; exit 1
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# THIS WINDOW: the quiet second way. The same steps, one after the other. A step that did not work stops the set-up, says why, and is
+# tried again in the SAME run, because a setup code works once (task 6ba010b2). The words are those of wt-again.sh.
+# ══════════════════════════════════════════════════════════════════════════════
+$Why = @{
+  cancelled = 'It was cancelled.'; offline = 'The internet could not be reached. Check the connection.'
+  server = 'The server did not answer as it should. Wait a minute.'; changed = 'The download did not arrive complete, so it was not used.'
+  refused = 'The download did not pass the safety checks, so it was not used.'; space = 'There is not enough free space on this computer. Free some space first.'
+  permission = 'This computer did not let the installer make the change.'; unknown = 'The reason is not known yet.'
+}
+$script:Ticket = $null
+function Send-Help([string]$title, $r, [int]$tries) {
+  $sys = "Windows $([Environment]::OSVersion.Version)"
+  Write-Host "`n  This is all that is sent. No password or key is in it.`n    Step: $title`n    Reason: $($Why[$r.why])`n    Error: $($r.detail)`n    Tries: $tries`n    System: $sys"
+  $mail = "$(Read-Host '  Your mail address for the answer (leave empty to send nothing)')" -replace '[^A-Za-z0-9._%+@-]', ''
+  if (-not $mail) { Write-Host '  Nothing was sent.'; return }
+  $f = Join-Path $CfgDir 'help-device'; if (-not (Test-Path $f)) { Set-Content -Path $f -Value ([guid]::NewGuid().ToString('N')) }
+  $body = @{ flow = 'add-computer'; step = $title; outcome = $(if ($r.why -eq 'cancelled') { 'cancelled' } else { 'failed' }); code = $r.why; detail = "$($r.detail)"; tries = $tries; system = $sys; email = $mail; device = "$(Get-Content $f -TotalCount 1)" } | ConvertTo-Json
+  $origin = if ($env:WT_ORIGIN) { $env:WT_ORIGIN } else { 'https://my.wikitata.com' }
+  try {
+    $a = Invoke-RestMethod -Method Post -Uri "$origin/i/help" -TimeoutSec 20 -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+    if (-not $a.ticket) { throw 'no ticket' }
+    $script:Ticket = $a.ticket; Write-Host "  Support has it. Your ticket number is $($a.ticket). The answer comes by mail to $mail."
+  } catch { Write-Host '  It could not be sent. Please write to support@wikitata.com.' }
+}
+function Run-Step([string]$name, [string]$title, [string]$no) {
+  Write-Host "`n  $no  $title" -ForegroundColor White
+  for ($tries = 1; ; $tries++) {
+    $r = Invoke-Step $name
+    if ($r.ok) { Ok 'Done'; return }
+    Write-Host "  Not done: $title" -ForegroundColor Red
+    if ($r.why -eq 'signed-out') {
+      Write-Host "  The sign-in of this run is no longer valid. What is done stays done.`n  Open https://my.wikitata.com/setup and run the new line there. It goes on from this step."; throw 'wikiTaTa set-up stopped: signed out'
+    }
+    Write-Host "  $($Why[$r.why])"
+    while ($true) {
+      if ($tries -ge 3 -and -not $script:Ticket) { Write-Host "`n  Contact wikiTaTa support?" }
+      $k = "$(Read-Host '  Press Enter to try again, s to contact support, q to stop')"
+      if ($k -eq 's') { Send-Help $title $r $tries; continue }
+      if ($k -eq 'q') { Write-Host "`n  Stopped at: $title. What is done stays done.`n  To go on later: open https://my.wikitata.com/setup and run the line there. It goes on from this step."; throw 'wikiTaTa set-up stopped' }
+      break
+    }
+  }
+}
+if (-not $WT_USERNAME) { Start-Process 'https://my.wikitata.com/setup'; Write-Host '  Opening the wikiTaTa setup page in your browser. Sign in there; it gives you the line to run here.'; return }
+Write-Host @"
+
+  Set up this computer for Claude Code
+
+  wikiTaTa does these things, in this order:
+    1. Git, and three small helpers (Node, Python, jq)
+    2. Claude Code, from Anthropic
+    3. Sign in to Claude, in your browser
+    4. wikiTaTa's rules and checks, and the connection to your wikiTaTa
+
+  What is already on this computer is left as it is. Windows asks for no administrator.
+  What was added is noted in $AddedDir
+
+"@
+if ("$(Read-Host '  Press Enter to begin, q to stop')" -eq 'q') { Write-Host '  Nothing was changed.'; return }
+Run-Step 'tools'   'Git, Node, Python and jq' '1 of 4'
+Run-Step 'claude'  'Claude Code' '2 of 4'
+Run-Step 'login'   'Sign in to Claude' '3 of 4'
+Run-Step 'connect' 'wikiTaTa in Claude Code' '4 of 4'
+
+# ── FOR DEVELOPERS OF WIKITATA ITSELF: nothing later depends on it ────────────
+if ("$(Read-Host '  Do you work on wikiTaTa itself? Then add the developer tools (our repo, Chrome, the app, the browser helper, self-heal) [y/N]')" -match '^(y|yes)$') {
+$HasWinget = Test-App 'winget'
 # ── STAGE 1b — Google Chrome (S1115, task dd2ad641) — installed only with a yes ──
 Banner 'STAGE 1b — Google Chrome' 'the browser wikiTaTa and its helper are built and tested on'
 Why 'wikiTaTa runs in your browser, and the wikiTaTa browser helper is a Chrome extension.'
@@ -185,82 +459,6 @@ try {
   LogLocal 'stage1d' 'skip' 'helper-download'
 } finally { $helperPs = $null }
 
-# ── STAGE 2 — Dependencies (git) ─────────────────────────────────────────────
-Banner 'STAGE 2 — Dependencies' 'git'
-Why 'git is needed to clone the wikiTaTa repo and pull future updates.'
-Why 'Already installed? This stage skips in under a second.'
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-  if ($HasWinget) {
-    Invoke-Retry 3 2 { winget install --id Git.Git -e --accept-source-agreements --accept-package-agreements --silent | Out-Null }
-    $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-  } else { throw 'git missing and winget unavailable — install Git for Windows, then re-run' }
-}
-Ok "git $((git --version) -replace 'git version ','')"
-LogLocal 'stage2' 'ok' 'git'
-
-# ── STAGE 3 — Node.js ────────────────────────────────────────────────────────
-Banner 'STAGE 3 — Node.js' 'LTS runtime for Claude Code + MCP server + poller'
-Why 'Claude Code runs on Node.js. The wikiTaTa MCP server — the bridge between'
-Why 'Claude and your workspace — also runs on Node.js. Both need it at runtime.'
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  if ($HasWinget) {
-    Invoke-Retry 3 2 { winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements --silent | Out-Null }
-    $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-  } else { throw 'node missing and winget unavailable — install Node LTS, then re-run' }
-}
-Ok "node $(node --version)"
-LogLocal 'stage3' 'ok' (node --version)
-
-# ── STAGE 4 — Claude Code CLI ────────────────────────────────────────────────
-Banner 'STAGE 4 — Claude Code' 'Anthropic native installer (claude.exe)'
-Why 'Claude Code is the AI assistant you will use every day. This is the CLI that'
-Why 'loads your MCP servers, manages your config, and runs your sessions.'
-# S1314 (task d1693cca): the npm package installs claude.ps1, which a default Windows (execution policy Restricted)
-# refuses to run in every NEW PowerShell window. The native installer ships claude.exe into ~\.local\bin.
-$ClaudeBin = Join-Path $env:USERPROFILE '.local\bin'
-$cc = Get-Command claude -ErrorAction SilentlyContinue
-if (-not $cc -or $cc.CommandType -ne 'Application') {
-  Invoke-Retry 3 3 { Invoke-RestMethod 'https://claude.ai/install.ps1' | Invoke-Expression | Out-Null }
-  $userPath = [Environment]::GetEnvironmentVariable('Path','User')
-  if (-not (($userPath -split ';') -contains $ClaudeBin)) {
-    [Environment]::SetEnvironmentVariable('Path', ($ClaudeBin + ';' + $userPath).TrimEnd(';'), 'User')
-    Ok "Added $ClaudeBin to your PATH (new terminals find claude)"
-  }
-  $env:Path = $ClaudeBin + ';' + [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-}
-if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { throw "Claude Code did not install — run: irm https://claude.ai/install.ps1 | iex, then re-run this command" }
-Ok "claude $(Invoke-Native { claude --version })"
-LogLocal 'stage4' 'ok' 'claude-code'
-
-# ── STAGE 4b — Hook tools: jq + Python 3 (S1314, task d1693cca) ──────────────
-# The starter kit's safety hooks are shell scripts that call jq and python3 (Claude Code runs them in Git Bash).
-# A clean Windows has neither — `python3` is only the Microsoft Store stub — so the system check found 2 dead hooks.
-# Both install per user (no admin prompt). python3 gets a one-line shim in ~\.local\bin, which is ahead of the Store
-# stub on PATH (python.org's Windows build ships python.exe only).
-Banner 'STAGE 4b — Hook tools' 'jq + Python 3 for the starter kit safety hooks'
-Why 'The safety checks that keep Claude from leaking secrets are small scripts;'
-Why 'they read JSON with jq and Python. Installed for you only, no admin prompt.'
-if ($HasWinget) {
-  if (-not (Get-Command jq -ErrorAction SilentlyContinue)) {
-    try { Invoke-Retry 3 2 { winget install --id jqlang.jq -e --scope user --accept-source-agreements --accept-package-agreements --silent | Out-Null } } catch { }
-  }
-  $pyOk = $false
-  try { $pyOk = ((Invoke-Native { python --version }) -match '^Python 3') } catch { }
-  if (-not $pyOk) {
-    try { Invoke-Retry 3 2 { winget install --id Python.Python.3.13 -e --scope user --accept-source-agreements --accept-package-agreements --silent | Out-Null } } catch { }
-  }
-  $env:Path = $ClaudeBin + ';' + [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-}
-New-Item -ItemType Directory -Force -Path $ClaudeBin | Out-Null
-$Py3Shim = Join-Path $ClaudeBin 'python3'
-if (-not (Test-Path $Py3Shim)) { [IO.File]::WriteAllText($Py3Shim, "#!/bin/sh`nexec python `"`$@`"`n") }
-$userPath = [Environment]::GetEnvironmentVariable('Path','User')
-if (-not (($userPath -split ';') -contains $ClaudeBin)) { [Environment]::SetEnvironmentVariable('Path', ($ClaudeBin + ';' + $userPath).TrimEnd(';'), 'User') }
-$jqV = Invoke-Native { jq --version }; $pyV = Invoke-Native { python --version }
-if ($jqV) { Ok "jq $jqV" } else { Warn2 'jq not installed — install it with: winget install jqlang.jq' }
-if ("$pyV" -match '^Python 3') { Ok "$pyV (python3 → $Py3Shim)" } else { Warn2 'Python 3 not installed — install it with: winget install Python.Python.3.13' }
-LogLocal 'stage4b' 'ok' "jq:$([bool]$jqV) python:$("$pyV" -match '^Python 3')"
-
 # ── STAGE 5 — wikiTaTa repo (optional: self-heal tools) ─────────────────────
 # S1253: the MCP is hosted (mcp.wikitata.com) — no local MCP server is cloned or built. The private repo only carries the
 # self-heal poller. The clone never prompts (Git Credential Manager used to open a sign-in on a fresh machine) and a
@@ -277,124 +475,6 @@ if (-not (Test-Path (Join-Path $RepoDir '.git'))) {
 }
 if (Test-Path (Join-Path $RepoDir '.git')) { Ok "Repo ready: $RepoDir"; LogLocal 'stage5' 'ok' $RepoDir }
 else { Write-Host '  Skipped — repo not cloned (no GitHub key for it yet). wikiTaTa works without it.' -ForegroundColor DarkGray; LogLocal 'stage5' 'skipped' 'no_clone' }
-
-# ── STAGE 6 — Credential storage (DPAPI, never plaintext) ────────────────────
-Banner 'STAGE 6 — Credential storage' 'WT_JWT → DPAPI-protected file (CurrentUser scope)'
-Why 'Your JWT is encrypted using Windows DPAPI — only your Windows account can'
-Why 'decrypt it. Never written to env vars, never logged, never exposed in ps output.'
-if ($WT_JWT) {
-  New-Item -ItemType Directory -Force -Path $CfgDir | Out-Null
-  ProtectToFile $WT_JWT (Join-Path $CfgDir 'wt-jwt.dpapi') ([System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-  Ok "JWT stored DPAPI-protected ($CfgDir\wt-jwt.dpapi)"
-  LogLocal 'stage6' 'ok' 'dpapi-currentuser'
-} else { LogLocal 'stage6' 'skipped' 'no_jwt' }
-
-# ── STAGE 7 — Claude MCP registration ────────────────────────────────────────
-# S1216 (task 03860769): the MCP is HOSTED over HTTPS — the same registration wt-connect.sh and onboard-linux.sh make.
-Banner 'STAGE 7 — Claude MCP registration' 'claude mcp add --transport http (user scope)'
-Why 'Tells Claude Code where the hosted wikiTaTa MCP lives. Sign-in opens in your'
-Why 'browser on first launch (/mcp). Nothing runs locally, no secret on disk.'
-$WtMcpUrl = 'https://mcp.wikitata.com/mcp'
-# S1253 (task 81e3f575, card 9f04ed77 §0): when your Claude account already has the claude.ai wikiTaTa connector, a
-# `wikitata` row from `claude mcp add` is the same server twice — skip it. Same rule as wt-connect.sh (macOS / Linux).
-$ConnectorRe = '(?m)^claude\.ai [^:]+: https://mcp\.wikitata\.com/mcp'
-try {
-  $mcpListNow = (Invoke-Native { claude mcp list } | Out-String)
-  $cur = (Invoke-Native { claude mcp get wikitata } | Out-String)
-  if ($mcpListNow -match $ConnectorRe) {
-    Ok 'claude.ai wikiTaTa connector found on your Claude account — skipping claude mcp add (no duplicate)'
-    if ($cur -match [regex]::Escape($WtMcpUrl) -and ($mcpListNow -match ($ConnectorRe + '.*Connected'))) {
-      Invoke-Native { claude mcp remove wikitata -s user } | Out-Null
-      Write-Host '  removed the duplicate user-scope wikitata entry — the connector serves the same tools' -ForegroundColor Yellow
-    }
-    LogLocal 'stage7' 'ok' 'connector_present'
-  } elseif ($cur -match [regex]::Escape($WtMcpUrl)) {
-    Ok 'wikiTaTa MCP already registered (HTTPS, user scope) — skipping claude mcp add'
-    LogLocal 'stage7' 'ok' 'already_registered'
-  } else {
-    if ($cur) { Invoke-Native { claude mcp remove wikitata -s user } | Out-Null }
-    Invoke-Native { claude mcp add --scope user --transport http wikitata $WtMcpUrl } | Out-Null
-    Ok "wikiTaTa MCP registered: $WtMcpUrl (user scope, ~\.claude.json)"
-    LogLocal 'stage7' 'ok' 'mcp_registered_http'
-  }
-} catch { Warn2 "MCP registration failed — run: claude mcp add --scope user --transport http wikitata $WtMcpUrl"; LogLocal 'stage7' 'fail' $_.Exception.Message }
-
-# ── STAGE 7a — wikiTaTa activation exchange (S549) ──────────────────────────
-# The CACP coordination token is delivered ONLY via the activate edge fn (the
-# anon bootstrap RPC is revoked). The same exchange registers the device
-# server-side over a direct DB connection. It runs FIRST (S1314): the client-side RPC below is refused for /setup
-# tokens (lobby and tenant JWTs carry no wt_user claim), so it is only the fallback. And it runs before the golden
-# seed (S1314): the seed's parity report must carry this seat token — the tokenless call is refused since s1076d step 7.
-Banner 'STAGE 7a — wikiTaTa activation' 'CACP coordination token + server-side device registration'
-Why 'The CACP token lets Claude sessions on this machine coordinate through the'
-Why 'Now Board. It is delivered only by this one authenticated exchange.'
-$SelfHealTokenFile = Join-Path $DataDir 'selfheal-token.dpapi'
-$SelfHealHash = ''
-try {
-  New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-  if (-not (Test-Path $SelfHealTokenFile)) {
-    $rng = [byte[]]::new(32); [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rng)
-    $tokenPlain = -join ($rng | ForEach-Object { $_.ToString('x2') })
-    ProtectToFile $tokenPlain $SelfHealTokenFile ([System.Security.Cryptography.DataProtectionScope]::LocalMachine)
-  } else {
-    $tokenPlain = [Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($SelfHealTokenFile), $null, 'LocalMachine'))
-  }
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  $SelfHealHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tokenPlain)) | ForEach-Object { $_.ToString('x2') })
-  Remove-Variable tokenPlain
-} catch { LogLocal 'stage7a' 'selfheal_token' $_.Exception.Message }
-$SelfHealRegistered = $false
-$DeviceId = ''
-if ($WT_JWT) {
-  try {
-    $actBody = @{ mode = 'setup'; jwt = $WT_JWT; username = $WT_USERNAME; selfheal_token_hash = $SelfHealHash; hostname = $env:COMPUTERNAME; platform = 'windows'; device_label = "Windows — $env:COMPUTERNAME" } | ConvertTo-Json
-    $act = Invoke-RestMethod -Method Post -Uri 'https://onoujmfhlrhvcqzjniei.supabase.co/functions/v1/activate' -TimeoutSec 25 -ContentType 'application/json; charset=utf-8' -Body $actBody
-    if ($act.ok -and $act.cacp_token) {
-      ProtectToFile "$($act.cacp_token)" (Join-Path $CfgDir 'wt-cacp.dpapi') ([System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-      Ok "CACP token stored DPAPI-protected ($CfgDir\wt-cacp.dpapi)"
-      LogLocal 'stage8b' 'cacp_stored' 'dpapi-currentuser'
-    } else {
-      Warn2 'CACP token not delivered — first Claude session can re-fetch'
-      LogLocal 'stage8b' 'cacp_missing' ''
-    }
-    if ($act.selfheal_registered) { $SelfHealRegistered = $true }
-    if ($act.device_registered) {
-      $DeviceId = "$($act.device_id)"
-      Ok "Device registered via exchange: $DeviceId"
-      LogLocal 'stage8b' 'device_registered' $DeviceId
-    }
-  } catch { Warn2 "Activation exchange failed: $($_.Exception.Message)"; LogLocal 'stage8b' 'fail' $_.Exception.Message }
-} else { LogLocal 'stage8b' 'skipped' 'no_jwt' }
-
-# ── STAGE 7b — Golden seed: the ONE seed step every installer runs (S1216, task 03860769) ──
-# Next to this script when cloned, otherwise fetched from WT_BASE (an `irm | iex` run has no script directory).
-# The seed writes ~/.claude/hooks/.cacp-user, installs + applies the signed bundle twice, exits 0 only at parity.
-Banner 'STAGE 7b — Golden seed' 'signed golden bundle → hooks, CLAUDE.md, settings, parity'
-$WtBase = if ($env:WT_BASE) { $env:WT_BASE } else { 'https://start.wikitata.com' }
-$SeedMjs = Join-Path $RepoDir 'install-golden-bootstrap.mjs'
-if (-not (Test-Path $SeedMjs)) {
-  $SeedMjs = Join-Path $CfgDir 'install-golden-bootstrap.mjs'
-  try { Invoke-RestMethod "$WtBase/install-golden-bootstrap.mjs" -OutFile $SeedMjs } catch { Remove-Item $SeedMjs -ErrorAction SilentlyContinue }
-}
-if (Test-Path $SeedMjs) {
-  $env:WT_ACTOR = $WT_USERNAME; $env:WT_USER = $WT_USERNAME
-  Remove-Item Env:WT_SB_KEY -ErrorAction SilentlyContinue; Remove-Item Env:WT_SB_URL -ErrorAction SilentlyContinue
-  node $SeedMjs
-  if ($LASTEXITCODE -eq 0) { Ok 'Golden bundle installed + applied — status=parity, re-checked every session start'; LogLocal 'stage7b' 'ok' 'parity' }
-  else { Warn2 "Golden bundle not in parity yet — finish with: `$env:WT_ACTOR='$WT_USERNAME'; node `"$SeedMjs`""; LogLocal 'stage7b' 'fail' "exit $LASTEXITCODE" }
-} else {
-  Warn2 "Golden seed unavailable from $WtBase — finish with: irm $WtBase/install-golden-bootstrap.mjs -OutFile seed.mjs; `$env:WT_ACTOR='$WT_USERNAME'; node seed.mjs"
-  LogLocal 'stage7b' 'fail' 'seed_missing'
-}
-
-# ── STAGE 8 — Device registration ────────────────────────────────────────────
-# S1314: the exchange (Stage 7a) is the one registration path, as on Linux. The client-side wt_device_register RPC that
-# used to run here is refused for every /setup token (401), so on a brand-new account it only printed a WARN.
-Banner 'STAGE 8 — Device registration' 'this machine → Settings → Devices'
-Why 'Registers this machine in your wikiTaTa workspace. Lets you see and manage'
-Why 'all your connected devices from Settings → Devices.'
-if ($DeviceId) { Ok "Device registered: $DeviceId"; LogLocal 'stage8' 'device_registered' 'via-exchange' }
-else { Write-Host '  This machine registers with wikiTaTa in your first Claude session (a new account has no workspace entry yet).' -ForegroundColor DarkGray; LogLocal 'stage8' 'device_pending' 'first_session' }
 
 # ── STAGE 9 — Self-heal handshake (card ce413352) ────────────────────────────
 Banner 'STAGE 9 — Self-heal handshake' 'token (DPAPI) + config + Scheduled Task poller + first boot-audit'
@@ -434,33 +514,12 @@ if ($SelfHealOk) {
   } catch { Warn2 'Boot audit failed (poller retries at startup)'; LogLocal 'stage9' 'audit_fail' '' }
 }
 
-# ── STAGE 10 — Live validation + MCP verify ──────────────────────────────────
-Banner 'STAGE 10 — Live validation' 'node, claude, MCP registration'
-Why 'Runs the full stack end-to-end: Node runtime, Claude CLI and the wikiTaTa MCP'
-Why 'registration. Catches problems before you open Claude for the first time.'
-$v = 0
-if ((node -e "console.log('ok')") -eq 'ok') { Ok 'Node runtime: ok' } else { Warn2 'Node runtime check failed'; $v++ }
-if (Get-Command claude -ErrorAction SilentlyContinue) { Ok 'Claude CLI: ok' } else { Warn2 'Claude CLI missing'; $v++ }
-$mcpList = Invoke-Native { claude mcp list } | Out-String
-if ((Invoke-Native { claude mcp get wikitata } | Out-String) -match [regex]::Escape($WtMcpUrl)) { Ok 'wikiTaTa MCP: registered (user scope, HTTPS)' }
-elseif ($mcpList -match $ConnectorRe) { Ok 'wikiTaTa MCP: from your claude.ai connector' }
-else { Warn2 'wikiTaTa MCP not registered'; $v++ }
-LogLocal 'stage10' ($(if ($v -eq 0) { 'validation_pass' } else { 'validation_fail' })) "errors:$v"
+} # developers
 
-# ── STAGE 11 — MCP-Verified Handshake (ONBOARD-M6, task f8c367c2, north-star 8c047748 §5) ──
-# Final gate: ask the LIVE MCP server (mcp.wikitata.com) to confirm this exact
-# (user, device) pair resolves to a real wikiTaTa account with a usable config,
-# and report platform health. The verdict prints HERE, before the terminal is
-# done — a hard failure (server unreachable / device unknown / account missing)
-# throws so nothing pretends the install worked (stops the irm|iex run without
-# killing the window).
-Banner 'STAGE 11 — MCP-Verified Handshake' 'Confirming Claude can see your wikiTaTa account — live, end-to-end'
-Why 'This is the proof step: the live wikiTaTa MCP server confirms your account,'
-Why 'this device, and platform health — end-to-end, before the terminal closes.'
-
-$WT_MCP_BASE = if ($env:WT_MCP_BASE) { $env:WT_MCP_BASE } else { 'https://mcp.wikitata.com' }
-
+# ── The last check, with the live server ──────────────────────────────────────
 $script:VERIFIED_LINE = ''
+function Step-verify {
+$WT_MCP_BASE = if ($env:WT_MCP_BASE) { $env:WT_MCP_BASE } else { 'https://mcp.wikitata.com' }
 if (-not $DeviceId) {
   # Not a failure (S1314, same rule as onboard-linux.sh since S1253): a brand-new account has no entity yet, so the
   # exchange cannot register the device; the first Claude session does. Claude, the MCP and the golden bundle were
@@ -487,11 +546,7 @@ for ($vh = 1; $vh -le 3; $vh++) {
 
 if (-not $verify) {
   LogLocal 'stage11' 'verify_unreachable' $WT_MCP_BASE
-  Write-Host '  FAIL: NOT VERIFIED — could not reach the wikiTaTa MCP server after 3 attempts.' -ForegroundColor Red
-  Write-Host '  Remedy: check your internet connection, then re-run just the check:' -ForegroundColor Yellow
-  Write-Host "    irm `"$verifyUrl`"" -ForegroundColor DarkGray
-  Write-Host '  Help: re-run the one-liner from start.wikitata.com/onboard, or contact support' -ForegroundColor Yellow
-  throw 'VERIFY failed: MCP server unreachable'
+  Stop-Step 'offline' $WT_MCP_BASE
 }
 
 if ($verify.ok -eq $true) {
@@ -506,17 +561,17 @@ if ($verify.ok -eq $true) {
   $gate   = if ($verify.PSObject.Properties['error'])  { $verify.error }  else { 'unknown_error' }
   $remedy = if ($verify.PSObject.Properties['remedy']) { $verify.remedy } else { 'Re-run the personalized one-liner from start.wikitata.com/onboard' }
   LogLocal 'stage11' 'verify_fail' $gate
-  Write-Host "  FAIL: NOT VERIFIED — failed gate: $gate" -ForegroundColor Red
-  Write-Host "  Remedy: $remedy" -ForegroundColor Yellow
-  Write-Host '  Help: request a new activation link at start.wikitata.com/request-token, or contact support' -ForegroundColor Yellow
-  throw "VERIFY failed: $gate"
+  Write-Host "  $remedy" -ForegroundColor Yellow
+  Stop-Step 'server' $gate
 }
 } # end: device-scoped handshake
+}
+Run-Step 'verify' 'The last check with wikiTaTa' 'And'
 
 # ── STAGE 12 — Final report ──────────────────────────────────────────────────
 Banner 'COMPLETE' 'wikiTaTa is set up on this Windows machine'
-if (($script:Errors + $v) -eq 0) { Write-Host "  PASS — everything installed and verified." -ForegroundColor Green }
-else { Write-Host "  DONE with $($script:Errors + $v) issue(s) — see warnings above." -ForegroundColor Yellow }
+if ($script:Errors -eq 0) { Write-Host "  PASS — everything installed and verified." -ForegroundColor Green }
+else { Write-Host "  DONE with $$script:Errors issue(s) — see warnings above." -ForegroundColor Yellow }
 # Re-print the handshake verdict — this is the line that must survive until the
 # user reads it (ONBOARD-M6).
 if ($script:VERIFIED_LINE) { Write-Host "  $($script:VERIFIED_LINE)" -ForegroundColor Green }
@@ -542,4 +597,4 @@ if (-not $SystemCheckRan) {
 }
 Write-Host "  Your workspace: https://my.wikitata.com`n"
 WtSvcUpsert 'onboard:status' $null $CfgDir 'active' 'windows_complete'
-LogLocal 'final' 'done' "errors:$($script:Errors + $v)"
+LogLocal 'final' 'done' "errors:$$script:Errors"
