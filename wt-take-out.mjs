@@ -25,7 +25,7 @@ const PUSH_KEY = 'url.git@github.com:.pushInsteadOf';
 /** Files outside ~/.claude that wikiTaTa writes a part into. */
 const SHARED = ['.gitconfig', '.zshrc', '.zprofile', '.bashrc', '.profile', '.ssh/config'];
 /** In ~/.claude, and never ours: the person's chats and what Claude itself keeps. */
-const CLAUDES = /^(projects|file-history|plugins|cache|backups|downloads|debug|image-spool|plans|sessions|session-env|shell-snapshots|statsig|todos|telemetry|skills\/synced|history\.jsonl|\.credentials\.json|\.last-cleanup)(\/|$)/;
+const CLAUDES = /^(projects|file-history|plugins|cache|backups|downloads|debug|image-spool|plans|sessions|session-env|shell-snapshots|statsig|todos|telemetry|skills\/synced|state\/(mcp-discover-verdicts|device-[a-z-]+)\.json|history\.jsonl|\.credentials\.json|\.last-cleanup)(\/|$)/;
 const BIG = 2 << 20;
 /** The folders of ~/.claude the rules write into. */
 const RULES_DIRS = /^(hooks|skills|bin|wt-guard|selfheal|drive|cloud|claude-md|settings|password-window-guard|ssh|commands|agents)\//;
@@ -167,7 +167,7 @@ export async function out({ dry = false } = {}) {
 		else { aside('CLAUDE.md'); back('CLAUDE.md'); }
 	}
 	// what our files wrote while they worked, and what the set-up wrote beside the record
-	const loose = [...walk(join(C, 'state')).map((r) => `state/${r}`), ...names(join(C, 'hooks')).filter((n) => /^(\.cacp-.*|.*\.log)$/.test(n)).map((n) => `hooks/${n}`), ...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`), '.device-id', 'wikitata_env.sh'];
+	const loose = [...walk(join(C, 'state')).map((r) => `state/${r}`).filter((r) => !CLAUDES.test(r)), ...names(join(C, 'hooks')).filter((n) => /^(\.cacp-.*|.*\.log)$/.test(n)).map((n) => `hooks/${n}`), ...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`), '.device-id', 'wikitata_env.sh'];
 	for (const r of loose) if (!(was && r in was.files)) drop(join(C, r)); else back(r);
 	// links to our files, which the rules put where commands are found
 	const bin = join(H, '.local/bin');
