@@ -10,6 +10,7 @@ set -uo pipefail
 # S1216: keep a username the /i/<code> shim EXPORTED. This line used to be "${1:-}", which wiped the shim's
 # WT_USERNAME, so every signed-in one-liner fell into the "no username → open the browser" exit below.
 [ "${1:-}" = "--step" ] || WT_USERNAME="${1:-${WT_USERNAME:-}}"
+export -n WT_JWT 2>/dev/null || true   # the sign-in stays in this shell: no program we start gets it in its environment
 
 # ── Linux → the ONE Linux installer (S1253, task 81e3f575; One Instance Law) ──
 # /i/<code> serves this script to Mac AND Linux. Everything below is macOS (Xcode, Homebrew, keychain, launchd), so
@@ -17,7 +18,13 @@ set -uo pipefail
 # /i/<code> shim exported.
 if [ "$(uname -s)" = "Linux" ]; then
   export WT_USERNAME
-  exec bash <(curl -fsSL "${WT_BASE:-https://start.wikitata.com}/onboard-linux.sh")
+  # Fetched before it is started: an empty answer used to end the run without a word, with the setup code already used.
+  until WT_LINUX="$(curl -fsSL --max-time 60 "${WT_BASE:-https://start.wikitata.com}/onboard-linux.sh")" && [ -n "$WT_LINUX" ]; do
+    printf '\n  The next part could not be downloaded. Check the internet connection.\n  Press Enter to try again, q to stop: '
+    read -r _k </dev/tty || exit 1; [ "$_k" = q ] && exit 1
+  done
+  # The sign-in goes in front of the script text, not into the environment.
+  exec bash <(printf "WT_JWT='%s'\n" "${WT_JWT:-}"; printf '%s\n' "$WT_LINUX")
 fi
 
 # ── Colors + Symbols ─────────────────────────────────────────────────────────
@@ -79,7 +86,7 @@ has() { command -v "$1" >/dev/null 2>&1; }
 # login keychain as WT_CACP_TOKEN — the item every golden hook reads (it used to land under `wikitata-cacp`, which no
 # hook reads, so the seat looked tokenless). It is written with `security -i` fed on STDIN (printf is a shell builtin),
 # so it is never in any process's argv. The golden bootstrap then pulls the rest of this seat's secrets with it.
-SH_HASH=""; WT_DEVICE_ID=""; DEV_REGISTERED="false"; SH_REGISTERED="false"
+SEAT_WHY=server; SH_HASH=""; WT_DEVICE_ID=""; DEV_REGISTERED="false"; SH_REGISTERED="false"
 wt_activate_seat() {
   if ! /usr/bin/security find-generic-password -a "$USER" -s wt-selfheal-token >/dev/null 2>&1; then
     printf 'add-generic-password -U -a "%s" -s wt-selfheal-token -w "%s"\n' "$USER" "$(openssl rand -hex 32)" \
@@ -111,10 +118,10 @@ print(json.dumps({
   "platform": "darwin",
   "device_label": socket.gethostname().split(".")[0],
 }))' 2>/dev/null)
-  resp=$(printf '%s' "$payload" | curl -sf --max-time 25 \
+  resp=$(printf '%s' "$payload" | curl -s --max-time 25 -w '\n%{http_code}' \
     -X POST "https://onoujmfhlrhvcqzjniei.supabase.co/functions/v1/activate" \
     -H "Content-Type: application/json" --data-binary @- 2>/dev/null || true)
-  payload=""
+  payload=""; case "${resp##*$'\n'}" in 2??) resp="${resp%$'\n'*}" ;; 401|403) resp=""; SEAT_WHY=signed-out ;; ''|000) resp=""; SEAT_WHY=offline ;; *) resp="" ;; esac
   if [ -z "$resp" ]; then
     warn "Activation exchange unreachable — re-run setup from https://my.wikitata.com/setup to finish signing this seat in"
     return 0
@@ -157,6 +164,8 @@ app_no()   { say_app why "$1"; say_app detail "${2:-}"; if [ "$1" = cancelled ];
 added()    { mkdir -p "$WT_ADDED"; [ -f "$WT_ADDED/$1" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$WT_ADDED/$1"; }
 cpu()      { if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo arm64; else echo x64; fi; }
 apple_tools() { xcode-select -p >/dev/null 2>&1; }
+# Installed to the end, not only their folder: git and python3 start. Called by their full path, because /usr/bin/git opens Apple's window.
+apple_ready() { apple_tools && "$(xcode-select -p)/usr/bin/git" --version >/dev/null 2>&1 && "$(xcode-select -p)/usr/bin/python3" --version >/dev/null 2>&1; }
 node_ok()  { command -v node >/dev/null 2>&1 && [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]; }
 claude_ok() { command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1; }
 signed_in() { claude auth status 2>/dev/null </dev/null | grep -q '"loggedIn": *true'; }
@@ -203,11 +212,16 @@ app_step() {
       if ! apple_tools; then
         say_app ask apple        # Apple's own window opens now; the person answers it there
         xcode-select --install || true
-        sleep 3
-        until apple_tools; do
-          pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_tools || app_no cancelled "Apple's window was closed"; }
+        sleep 3; i=""; con=0
+        # Measured Dec 30 2026 on macOS 14: these files appear when the person has agreed, and are gone when the install has ended. Between
+        # the two nobody has to press anything, so `ask` is taken back. git starts some seconds before the end; `con` is for files left behind.
+        until apple_ready && { ! ls /Library/Updates/*/CLTools_* || [ "$con" -ge 60 ]; }; do
+          [ -z "$i" ] && ls /Library/Updates/*/CLTools_* && { i=1; say_app ask ""; }
+          apple_ready && con=$((con + 1))
+          pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_ready || app_no cancelled "Apple's window was closed"; }
           sleep 2
         done
+        sleep 2; pkill -9 -f 'Install Command Line Developer Tools.app'   # only "The software was installed" is left in it
         added apple-tools
       fi
       app_ok ;;
@@ -235,10 +249,13 @@ app_step() {
       app_ok ;;
     connect)
       IFS= read -r WT_JWT || true; IFS= read -r WT_USERNAME || true
-      [[ "$WT_USERNAME" =~ ^[a-z0-9.@_+-]+$ && "$WT_JWT" =~ ^[A-Za-z0-9._-]+$ ]] || app_no signed-out "no sign-in"
+      [[ "$WT_USERNAME" =~ ^[a-z0-9.@_+-]+$ && "$WT_JWT" =~ ^[A-Za-z0-9._-]*$ ]] || app_no signed-out "no sign-in"
+      # Without a sign-in only a Mac that has its seat token already goes on.
+      [ -n "$WT_JWT" ] || /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 || app_no signed-out "no sign-in"
       signed_in || app_no signed-out "claude"      # before wt-connect.sh: it looks for the wikiTaTa connection of the Claude account
       wt_activate_seat </dev/null; WT_JWT=""
-      /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 || app_no server "seat sign-in"
+      /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 || app_no "$SEAT_WHY" "seat sign-in"
+      [ "$DEV_REGISTERED" = true ] && say_app device "$WT_DEVICE_ID"; [ "$SH_REGISTERED" = true ] && say_app selfheal yes
       added rules
       get "${WT_BASE:-https://start.wikitata.com}/wt-connect.sh" "$t/wt-connect.sh"
       WT_WIZARD=1 bash "$t/wt-connect.sh" "$WT_USERNAME" </dev/null || app_no unknown "wt-connect"
@@ -277,125 +294,96 @@ if [ "${1:-}" = "--step" ]; then app_step "${2:-}"; fi
 # ── Open the landing page if no username provided (gate first) ───────────────
 if [ -z "${WT_USERNAME:-}" ] && [ -z "${1:-}" ]; then
   open "https://my.wikitata.com/setup" 2>/dev/null
-  echo ""
-  echo -e "  ${BD}Opening the wikiTaTa setup page in your browser...${RST}"
-  echo -e "  ${D}Enter your username and invite code there first.${RST}"
-  echo -e "  ${D}The browser will give you the right command to run here.${RST}"
-  echo ""
+  printf '\n  Opening the wikiTaTa setup page in your browser. Sign in there; it gives you the line to run here.\n\n'
   exit 0
 fi
 
-# ── Opening brief ────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════
+# TERMINAL MODE: the quiet second way. It runs the SAME steps as the app (app_step above), one after the other, and stops at a step
+# that did not work: it says what was not done and why, and goes on from there in the same run (task 6ba010b2). A setup code works
+# once, so nothing here ever sends the person back for a new one unless the sign-in itself ran out.
+# ═══════════════════════════════════════════════════════════════════════════════
+export PATH="$WT_BIN:$PATH"
+until WT_AGAIN="$(curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/wt-again.sh")" && [ -n "$WT_AGAIN" ]; do
+  printf '\n  This computer could not reach wikiTaTa. Check the internet connection.\n  Press Enter to try again, q to stop: '
+  read -r _k </dev/tty || exit 1; [ "$_k" = q ] && exit 1
+done
+eval "$WT_AGAIN"; WT_AGAIN=""
 
 clear
-printf '\n\n'
-echo -e "  ${BAR}"
-echo -e "  ${BD}wikiTaTa Developer Setup${RST}                          ${D}step 0 of $TOTAL${RST}"
-echo -e "  ${BAR}"
-printf '\n'
-echo -e "  ${BD}What this script does — and why every step is needed:${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Installs the tools Claude Code depends on${RST}"
-echo -e "  ${D}     Node.js, Homebrew, and Xcode CLT are the runtime foundation.${RST}"
-echo -e "  ${D}     Claude Code and the wikiTaTa MCP server both run on Node.js.${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Makes sure Google Chrome is installed${RST}"
-echo -e "  ${D}     wikiTaTa and its browser helper are built and tested on Chrome.${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Offers the wikiTaTa desktop app (optional)${RST}"
-echo -e "  ${D}     wikiTaTa in its own window, kept up to date by itself.${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Offers the wikiTaTa browser helper for Chrome (optional)${RST}"
-echo -e "  ${D}     Opens wikiTaTa links in the app, or in one wikiTaTa tab.${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Connects your machine to GitHub + installs wikiTaTa shell helpers${RST}"
-echo -e "  ${D}     The wikiTaTa MCP itself is hosted (HTTPS, mcp.wikitata.com) — nothing runs${RST}"
-echo -e "  ${D}     locally. SSH gives your machine trusted access to your own code.${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Registers your workspace with Claude Code${RST}"
-echo -e "  ${D}     Claude needs to know where the MCP server is and who you are.${RST}"
-echo -e "  ${D}     Without this, Claude is a generic AI — not your AI.${RST}"
-printf '\n'
-echo -e "  ${C}→${RST}  ${BD}Installs shell shortcuts and sets up self-monitoring${RST}"
-echo -e "  ${D}     wt_start / wt_end / wt_autolink speed up your daily workflow.${RST}"
-echo -e "  ${D}     Self-heal lets us diagnose and fix issues remotely.${RST}"
-printf '\n'
-echo -e "  ${D}Every step checks if something is already installed before touching it.${RST}"
-echo -e "  ${D}Safe to re-run. Fresh machine takes about 5 minutes.${RST}"
 printf '\n'
 echo -e "  ${BAR}"
+echo -e "  ${BD}Set up this Mac for Claude Code${RST}"
+echo -e "  ${BAR}"
 printf '\n'
-read -p "  Ready to begin? Press Enter... " _unused
+echo -e "  wikiTaTa does these things, in this order:"
+echo -e "    1. Apple's tools for programming, and two small helpers (Node, jq)"
+echo -e "    2. Claude Code, from Anthropic"
+echo -e "    3. Sign in to Claude, in your browser"
+echo -e "    4. wikiTaTa's rules and checks, and the connection to your wikiTaTa"
+printf '\n'
+echo -e "  ${D}What is already on this Mac is left as it is. None of these steps needs your Mac password.${RST}"
+echo -e "  ${D}What was added, and when, is noted in ~/.local/share/wikitata/added${RST}"
+printf '\n'
+[ "$(wt_ask '  Press Enter to begin, q to stop: ' q)" = q ] && { echo "  Nothing was changed."; exit 0; }
+
+step_app() { # connect gets the sign-in on standard input, like from the app
+  if [ "$1" = connect ]; then printf '%s\n%s\n' "${WT_JWT:-}" "$WT_USERNAME" | ( app_step connect ); else ( app_step "$1" </dev/null ); fi
+}
+# Reads the step's lines while it runs, and says at once when a window waits for the person. The rest goes to the file $1. The step
+# itself stays in front: bash lets Ctrl-C reach only that part, never a part it runs behind.
+step_lines() {
+  local line; trap '' INT
+  while IFS= read -r line; do case "$line" in
+    wt:ask=apple)    echo -e "  ${ARROW}  ${BD}A window from Apple is open.${RST} It may be behind your other windows."
+                     echo "     Press Install there, then agree to Apple's terms if you accept them. Nothing goes on until you answer it." ;;
+    wt:ask=claude)   echo -e "  ${ARROW}  ${BD}Claude waits for you in your browser.${RST} Say yes on its page, with your Claude account."
+                     echo "     Pressed Decline, or closed the page? Press Ctrl-C here, then Enter: the page opens again." ;;
+    wt:ask=)         echo "     Thank you. Apple downloads and installs its tools now. Nothing to press until it is done." ;;
+    wt:ask=wikitata) echo -e "  ${ARROW}  ${BD}wikiTaTa waits for you in your browser.${RST} Say yes on its page." ;;
+    wt:*) printf '%s\n' "$line" >>"$1" ;;
+  esac; done
+}
+WT_LINES="$(mktemp "${TMPDIR:-/tmp}/wt-step.XXXXXX")" || { echo "  There is no room for temporary files on this Mac."; exit 1; }
+trap 'rm -f "$WT_LINES"' EXIT
+run_step() { # step, title
+  local tries=0 line why detail state how
+  STEP=$((STEP + 1)); printf '\n'
+  echo -e "  ${BD}$STEP of $TOTAL  $2${RST}"
+  while :; do
+    why=""; detail=""; state=""
+    trap ':' INT   # Ctrl-C ends the step, not the question after it
+    : >"$WT_LINES"; step_app "$1" | step_lines "$WT_LINES"; trap - INT
+    while IFS= read -r line; do case "$line" in
+      wt:why=*) why="${line#wt:why=}" ;; wt:detail=*) detail="${line#wt:detail=}" ;; wt:state=*) state="${line#wt:state=}" ;;
+      wt:device=*) WT_DEVICE_ID="${line#wt:device=}"; DEV_REGISTERED=true ;; wt:selfheal=*) SH_REGISTERED=true ;;
+    esac; done <"$WT_LINES"
+    [ "$state" = ok ] && { ok "Done"; return 0; }
+    tries=$((tries + 1)); how=failed; [ "$state" = cancelled ] && { how=cancelled; why=cancelled; }
+    echo -e "  ${FAIL}  ${BD}Not done: $2${RST}"
+    if [ "$why" = signed-out ]; then
+      echo "     The sign-in of this run is no longer valid. What is done stays done."
+      echo "     Open https://my.wikitata.com/setup and run the new line there. It goes on from this step."; exit 1
+    fi
+    echo "     $(wt_why "${why:-unknown}")"
+    wt_again "$2" "${why:-unknown}" "$detail" "$tries" "$how" || {
+      printf '\n  Stopped at: %s. What is done stays done.\n  To go on later: open https://my.wikitata.com/setup and run the line there. It goes on from this step.\n' "$2"; exit 1; }
+  done
+}
+TOTAL=4
+run_step tools   "Apple's tools, Node and jq"
+run_step claude  "Claude Code"
+run_step login   "Sign in to Claude"
+run_step connect "wikiTaTa in Claude Code"
+SH_HASH="$(/usr/bin/security find-generic-password -a "$USER" -s wt-selfheal-token -w 2>/dev/null | tr -d '\n' | shasum -a 256 | cut -d' ' -f1)"
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# STEP 1: Xcode Command Line Tools
+# FOR DEVELOPERS OF WIKITATA ITSELF: everything a customer does not need, behind one question. Nothing later depends on it, so a part
+# that does not work is said and passed over.
 # ═══════════════════════════════════════════════════════════════════════════════
-
-step_header "Xcode Command Line Tools" "Git and build essentials for macOS"
-dim "Why: Git is bundled here — needed to clone the wikiTaTa repo and pull updates."
-dim "     Also provides the C compiler some npm packages need to build native modules."
-blank
-
-if xcode-select -p >/dev/null 2>&1; then
-  ok "Xcode is already installed. Great!"
-  ok "$(git --version)"
-  dim ""
-  dim "Moving on to the next step..."
-  sleep 1.5
-else
-  info "Xcode isn't installed yet — let's fix that."
-  blank
-  xcode-select --install 2>/dev/null
-  blank
-  echo -e "  ${Y}${BD}A system popup should appear.${RST}"
-  echo -e "  ${Y}Click Install and wait for it to finish (2-5 minutes).${RST}"
-  blank
-  read -p "  Press Enter when the install is done... " _unused
-  blank
-
-  if xcode-select -p >/dev/null 2>&1; then
-    ok "Xcode installed successfully!"
-    ok "$(git --version)"
-  else
-    fail "Xcode install didn't complete — try running xcode-select --install manually"
-    wait_for_enter
-  fi
-fi
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# STEP 2: Homebrew
-# ═══════════════════════════════════════════════════════════════════════════════
-
-step_header "Homebrew" "macOS package manager — makes installing everything else clean"
-dim "Why: The safest way to install Node.js and CLI tools on a Mac. Keeps things"
-dim "     updatable and out of system directories. Most developers already have it."
-blank
-
-if has brew; then
-  ok "Homebrew is already installed. Nice!"
-  dim "$(brew --version | head -1)"
-  dim ""
-  dim "Moving on to the next step..."
-  sleep 1.5
-else
-  info "Homebrew isn't installed yet — let's get it."
-  dim "This is the macOS package manager. Makes everything else easy."
-  blank
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  blank
-
-  echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile 2>/dev/null
-  eval "$(/opt/homebrew/bin/brew shellenv)" 2>/dev/null
-
-  if has brew; then
-    ok "Homebrew installed successfully!"
-    dim "$(brew --version | head -1)"
-  else
-    fail "Homebrew not found after install"
-    info "Try opening a new terminal tab and running: brew --version"
-    wait_for_enter
-  fi
-fi
+printf '\n'
+if ask_yn "Do you work on wikiTaTa itself? Then add the developer tools (GitHub key, our repo, Chrome, Supabase, Vercel, shell set-up)"; then
+STEP=0; TOTAL=8; HOME_DIR="$HOME"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STEP 2b: Google Chrome (S1115, task dd2ad641) — checked by bundle id, installed from Google's image if missing
@@ -539,115 +527,19 @@ fi
 WT_HELPER_SH=""
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# STEP 3: Node.js
+# Supabase + Vercel command line tools
 # ═══════════════════════════════════════════════════════════════════════════════
 
-step_header "Node.js" "Required for Claude Code, the setup wizard, and all CLI tools"
-dim "Why: Claude Code runs on Node.js. The wikiTaTa MCP server — the bridge between"
-dim "     Claude and your workspace — also runs on Node.js. Both need it at runtime."
+step_header "Command line tools" "Supabase and Vercel"
+dim "Why: manage your database and put your work online from Terminal."
 blank
-
-if has node; then
-  NODE_V=$(node -v)
-  ok "Node.js is already installed — $NODE_V. Perfect!"
-  dim "npm $(npm -v)"
-  dim ""
-  dim "Moving on to the next step..."
-  sleep 1.5
-else
-  if has brew; then
-    info "Node.js isn't installed yet — installing via Homebrew now."
-    dim "This powers Claude Code and all the CLI tools."
-    blank
-    brew install node
-    blank
-
-    if has node; then
-      ok "Node.js installed — $(node -v)"
-      dim "npm $(npm -v)"
-    else
-      fail "Node.js install failed — try: brew install node"
-      wait_for_enter
-    fi
-  else
-    fail "Can't install Node.js — Homebrew isn't available"
-    info "Go back and install Homebrew first, then re-run this script"
-    wait_for_enter
-  fi
-fi
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# STEP 4: CLI Tools (Claude Code, Supabase, Vercel)
-# ═══════════════════════════════════════════════════════════════════════════════
-
-step_header "CLI Tools" "Claude Code, Supabase CLI, Vercel CLI"
-dim "Why: Claude Code is the AI assistant you'll use every day. Supabase and Vercel"
-dim "     CLIs let you manage your database and deploy your work from the terminal."
-blank
-
-if ! has npm; then
-  fail "npm not found — Node.js is required for this step"
-else
-  # Claude Code
-  if has claude; then
-    ok "Claude Code — already installed"
-  else
-    info "Installing Claude Code — this is the AI assistant."
-    npm install -g @anthropic-ai/claude-code 2>&1 | tail -2
-    has claude && ok "Claude Code installed!" || fail "Claude Code install failed"
-  fi
-
-  # Supabase CLI
-  if has supabase; then
-    ok "Supabase CLI — already installed"
-  else
-    info "Installing Supabase CLI — database tools."
-    if has brew; then
-      brew install supabase/tap/supabase 2>&1 | tail -2
-    else
-      npm install -g supabase 2>&1 | tail -2
-    fi
-    has supabase && ok "Supabase CLI installed!" || fail "Supabase CLI install failed"
-  fi
-
-  # Vercel CLI
-  if has vercel; then
-    ok "Vercel CLI — already installed"
-  else
-    info "Installing Vercel CLI — deployment tools."
-    npm install -g vercel@latest 2>&1 | tail -2
-    has vercel && ok "Vercel CLI installed!" || fail "Vercel CLI install failed"
-  fi
-
-  blank
-  ok "All CLI tools ready."
-fi
-
-wait_for_enter
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# STEP 5: Identity
-# ═══════════════════════════════════════════════════════════════════════════════
-
-step_header "Your Identity" "wikiTaTa username — assigned to you when you were invited"
-dim "Why: Your username is how wikiTaTa recognizes you across every machine and"
-dim "     session. It's embedded in your Claude config so Claude knows who you are."
-blank
-
-if [ -n "${WT_USERNAME:-}" ]; then
-  ok "Username from environment: $WT_USERNAME"
-else
-  blank
-  read -p "  Your wikiTaTa username: " WT_USERNAME
-  blank
-
-  if [ -z "$WT_USERNAME" ]; then
-    fail "Username required. Check your invite from the wikiTaTa team."
-    exit 1
-  fi
-  ok "Username: $WT_USERNAME"
-fi
-
+if has supabase; then ok "Supabase CLI — already installed"
+elif has brew; then info "Installing Supabase CLI."; brew install supabase/tap/supabase 2>&1 | tail -2; has supabase && ok "Supabase CLI installed" || fail "Supabase CLI install failed"
+else warn "Supabase CLI needs Homebrew (https://brew.sh). Skipped."; SKIPPED=$((SKIPPED + 1)); fi
+NPM="$(command -v npm || echo "$WT_HOME/node/bin/npm")"
+if has vercel; then ok "Vercel CLI — already installed"
+elif [ -x "$NPM" ]; then info "Installing Vercel CLI."; PATH="$(dirname "$NPM"):$PATH" "$NPM" install -g --prefix "$HOME/.local" vercel@latest 2>&1 | tail -2; has vercel && ok "Vercel CLI installed" || fail "Vercel CLI install failed"
+else warn "Vercel CLI needs npm. Skipped."; SKIPPED=$((SKIPPED + 1)); fi
 wait_for_enter
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -772,13 +664,11 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# STEP 7: Clone wikiTaTa + Configure Claude Code
+# wikiTaTa repo + user-switch tools
 # ═══════════════════════════════════════════════════════════════════════════════
 
-step_header "Connect Claude to wikiTaTa" "Register the HTTPS MCP + install your shell helpers"
-dim "Why: Claude reaches your workspace through the wikiTaTa MCP over HTTPS (mcp.wikitata.com) —"
-dim "     a hosted server; nothing runs on your machine. This step registers that connection,"
-dim "     then installs your shell helpers + self-heal. Sign-in opens in your browser on first launch."
+step_header "wikiTaTa repo and tools" "The private repo and the user-switch helpers"
+dim "Why: the repo carries the shell helpers and self-heal. It needs a GitHub key that we have added."
 blank
 
 HOME_DIR="$HOME"
@@ -846,11 +736,6 @@ else
   WT_SB_URL_ACTIVE="$WT_SB_URL_TENANT"; WT_SB_KEY_ACTIVE="$WT_SB_KEY_TENANT"
 fi
 
-# The MCP registration is made in ONE place, wt-connect.sh (run below with the golden bundle, S1253, task 81e3f575):
-# it skips `claude mcp add` when your Claude account already has the claude.ai wikiTaTa connector, and otherwise adds
-# the user-scope HTTPS entry to ~/.claude.json. First Claude session opens your browser to sign in (OAuth).
-has claude || warn "Claude Code not found — the wikiTaTa MCP is registered when you re-run this after installing it"
-
 # ── wikiTaTa user-switch helpers (install to ~/.local/bin) ───────────────────
 # wt-switch-user: flip the MCP (+ shell) to any user/plane later (tenant or super).
 # wt-superuser-bootstrap: tier-2 keychain check for full superuser power.
@@ -881,22 +766,10 @@ else
   ok "settings.json (exists — kept)"
 fi
 
-
-wt_activate_seat
-
-# ~/.claude/CLAUDE.md is no longer written here (S1190, task 0d5d37bd): the golden bundle renders it per
-# seat from wikiTaTa/wikitata wt-mcp-server/claude-md/. wt-connect.sh is the one installer for that plumbing.
-dim "Installing the golden bundle (CLAUDE.md, hooks, skills) via wt-connect.sh"
-if curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/wt-connect.sh" | WT_WIZARD=1 bash -s "$WT_USERNAME"; then
-  ok "golden bundle + CLAUDE.md"
-else
-  warn "wt-connect.sh failed — re-run: curl -fsSL https://start.wikitata.com/wt-connect.sh | bash -s $WT_USERNAME"
-fi
-
 wait_for_enter
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# STEP 8: Shell Tools + Environment
+# Shell tools + environment
 # ═══════════════════════════════════════════════════════════════════════════════
 
 step_header "Shell Tools" "wt_autolink, wt_start, wt_end + environment variables"
@@ -955,7 +828,7 @@ else
   warn "Shell scripts not found — will be available after repo update"
 fi
 
-# Env vars - ONE place (S1253): wt-connect.sh (step 7) writes ~/.claude/wikitata_env.sh with WT_ACTOR / WT_USER /
+# Env vars - ONE place (S1253): wt-connect.sh (the step "wikiTaTa in Claude Code") writes ~/.claude/wikitata_env.sh with WT_ACTOR / WT_USER /
 # WT_SB_URL / WT_OUTPUT_DIR and sources it from ~/.zshrc. This step used to append the same exports to ~/.zshrc a
 # second time; an rc-file WT_SB_* export is what the seat audit fails as crosswiring (env.no-crosswiring), so a fresh
 # Mac failed its own system check. wt-connect.sh now also turns such a leftover line off on a re-run.
@@ -984,7 +857,7 @@ SH_PLIST="$HOME_DIR/Library/LaunchAgents/com.wikitata.selfheal.plist"
 if [ ! -f "$SH_DIR/poller.js" ]; then
   warn "tools/self-heal not in repo checkout — self-heal skipped (git pull later + re-run)"
 else
-  # 1)+2) Device token + the activate exchange ran in step 7 (wt_activate_seat, S1216): the seat token must be in
+  # 1)+2) Device token + the activate exchange ran in the shared step `connect` (wt_activate_seat, S1216): the seat token must be in
   #    the keychain BEFORE the golden bootstrap runs, so it can pull this seat's secrets on the same pass.
   # 3) Config (device_id from the exchange when registered; otherwise the first
   #    Claude session fills it when it registers the device + token hash via MCP).
@@ -1030,6 +903,8 @@ else
   fi
 fi
 
+fi # developers
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # DONE
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1049,9 +924,9 @@ fi
 # Desktop, the wikiTaTa connection, the starter kit, sign-in, every safety check — sends the result to your wikiTaTa
 # account (the Welcome card's "System check" step reads it), and prints ONE plain page: ✅ per part, or exactly what
 # to fix next, then the two closing steps. wt-seat-verify.mjs is the one audit; --wizard is its plain-words page.
-WT_VERIFY="$HOME_DIR/.claude/wt-seat-verify.mjs"
+WT_VERIFY="$HOME/.claude/wt-seat-verify.mjs"
 if curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/wt-seat-verify.mjs" -o "$WT_VERIFY" 2>/dev/null; then
-  node "$WT_VERIFY" --user "$WT_USERNAME" --submit --wizard --out "$HOME_DIR/.claude/wt-seat-audit-last.json" || ERRORS=$((ERRORS+1))
+  node "$WT_VERIFY" --user "$WT_USERNAME" --submit --wizard --out "$HOME/.claude/wt-seat-audit-last.json" || ERRORS=$((ERRORS+1))
 else
   warn "Could not download the system check — check the internet connection, then run: curl -fsSL https://start.wikitata.com/wt-seat-verify.mjs -o ~/.claude/wt-seat-verify.mjs && node ~/.claude/wt-seat-verify.mjs --submit --wizard"
   printf '\n'
