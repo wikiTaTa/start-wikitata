@@ -73,7 +73,7 @@ export function settingsWithoutUs(cfg, ours, was = {}) {
 		if (left.length) s.hooks[event] = left; else delete s.hooks[event];
 	}
 	if (s.hooks && !Object.keys(s.hooks).length && !was.hooks) delete s.hooks;
-	for (const k of Array.isArray(s._wtCoreEnvKeys) ? s._wtCoreEnvKeys : []) if (s.env) { if (was.env && k in was.env) s.env[k] = was.env[k]; else delete s.env[k]; }
+	for (const k of new Set([...(Array.isArray(s._wtCoreEnvKeys) ? s._wtCoreEnvKeys : []), 'WT_GUARD_ENFORCE'])) if (s.env) { if (was.env && k in was.env) s.env[k] = was.env[k]; else delete s.env[k]; }
 	if (s.env && !Object.keys(s.env).length && !was.env) delete s.env;
 	const p = s._wtCorePermissions;
 	if (p && typeof p === 'object') {
