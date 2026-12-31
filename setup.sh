@@ -253,6 +253,9 @@ app_step() {
       # Without a sign-in only a Mac that has its seat token already goes on.
       [ -n "$WT_JWT" ] || /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 || app_no signed-out "no sign-in"
       signed_in || app_no signed-out "claude"      # before wt-connect.sh: it looks for the wikiTaTa connection of the Claude account
+      # What is here now, written down once before the first change, so that `remove` can bring it back.
+      get "${WT_BASE:-https://start.wikitata.com}/wt-take-out.mjs" "$WT_HOME/take-out.mjs"
+      node "$WT_HOME/take-out.mjs" before || app_no space "the list of what was here"
       wt_activate_seat </dev/null; WT_JWT=""
       /usr/bin/security find-generic-password -a "$USER" -s WT_CACP_TOKEN >/dev/null 2>&1 || app_no "$SEAT_WHY" "seat sign-in"
       [ "$DEV_REGISTERED" = true ] && say_app device "$WT_DEVICE_ID"; [ "$SH_REGISTERED" = true ] && say_app selfheal yes
@@ -279,7 +282,13 @@ app_step() {
       app_ok ;;
     remove)
       [ -d "$WT_ADDED" ] || app_ok
-      if [ -f "$WT_ADDED/rules" ]; then app_no unknown "taking out the rules is not built yet"; fi
+      if [ -f "$WT_ADDED/rules" ] || [ -d "$WT_HOME/before" ]; then
+        curl -fsSL --max-time 20 -o "$t/take-out.mjs" "${WT_BASE:-https://start.wikitata.com}/wt-take-out.mjs" && node --check "$t/take-out.mjs" && cp "$t/take-out.mjs" "$WT_HOME/take-out.mjs"   # the newest one; without a connection the one from the set-up
+        [ -f "$WT_HOME/take-out.mjs" ] || app_no offline "wt-take-out.mjs"
+        i="$(node "$WT_HOME/take-out.mjs" out)" || { con="$(sed -n 's/^wt:why=//p' <<<"$i" | tail -1)"; app_no "${con:-unknown}" "$(sed -n 's/^wt:detail=//p' <<<"$i" | tail -1)"; }
+        while IFS= read -r c; do case "$c" in wt:kept=*|wt:copies=*) printf '%s\n' "$c" >&3 ;; esac; done <<<"$i"
+        rm -f "$WT_HOME/take-out.mjs"
+      fi
       if [ -f "$WT_ADDED/path" ]; then sed -i '' "\|$WT_PATH_MARK\$|d" "$HOME/.zshrc" && rm "$WT_ADDED/path"; fi
       if [ -f "$WT_ADDED/claude" ]; then rm -rf "$WT_BIN/claude" "$HOME/.local/share/claude" && rm "$WT_ADDED/claude"; fi
       if [ -f "$WT_ADDED/jq" ]; then rm -f "$WT_BIN/jq" "$WT_ADDED/jq"; fi

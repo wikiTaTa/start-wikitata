@@ -282,6 +282,11 @@ function Enter-Seat {
 function Step-connect {
   if ("$WT_USERNAME" -notmatch '^[a-z0-9.@_+-]+$' -or "$WT_JWT" -notmatch '^[A-Za-z0-9._-]*$') { Stop-Step 'signed-out' 'no sign-in' }
   if (-not (Test-SignedIn)) { Stop-Step 'signed-out' 'claude' }   # first: the connection below is looked for in that Claude account
+  # What is here now, written down once before the first change, so that `remove` can bring it back.
+  $out = Join-Path $WtHome 'take-out.mjs'
+  Get-Checked "$WtBase/wt-take-out.mjs" $out ''
+  & node $out before | Out-Host
+  if ($LASTEXITCODE -ne 0) { Stop-Step 'space' 'the list of what was here' }
   if ($WT_JWT) { Enter-Seat } elseif (-not (Test-Seat)) { Stop-Step 'signed-out' 'no sign-in' }
   Add-Mark 'rules'
   # One wikiTaTa per computer (S1253): the account's own connector, else our entry. Same rule as wt-connect.sh.
@@ -328,7 +333,18 @@ function Step-hello {
 function Step-remove {
   if (-not (Test-Path $AddedDir)) { return }
   $has = { param($n) Test-Path (Join-Path $AddedDir $n) }
-  if (& $has 'rules') { Stop-Step 'unknown' 'taking out the rules is not built yet' }
+  if ((& $has 'rules') -or (Test-Path (Join-Path $WtHome 'before'))) {
+    $out = Join-Path $WtHome 'take-out.mjs'
+    # the newest one; without a connection the one from the set-up
+    try { Invoke-WebRequest "$WtBase/wt-take-out.mjs" -OutFile "$out.new" -UseBasicParsing -TimeoutSec 20; & node --check "$out.new"; if ($LASTEXITCODE -eq 0) { Move-Item "$out.new" $out -Force } } catch { }
+    Remove-Item "$out.new" -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path $out)) { Stop-Step 'offline' 'wt-take-out.mjs' }
+    $said = @(& node $out out); $rc = $LASTEXITCODE
+    $val = { param($k) "$(@($said | Where-Object { $_ -like "wt:$k=*" } | Select-Object -Last 1) -replace "^wt:$k=", '')" }
+    if ($rc -ne 0) { $why = & $val 'why'; Stop-Step $(if ($why) { $why } else { 'unknown' }) (& $val 'detail') }
+    foreach ($l in $said) { if ($l -match '^wt:(kept|copies)=(.*)$') { Say-App $Matches[1] $Matches[2] } }
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+  }
   foreach ($n in 'git', 'node', 'python') { if (& $has $n) { Remove-Item (Join-Path $ToolDir $n) -Recurse -Force; Remove-Item (Join-Path $AddedDir $n) } }
   if (& $has 'jq') { Remove-Item (Join-Path $ClaudeBin 'jq.exe') -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $AddedDir 'jq') }
   if (& $has 'python3') { Remove-Item (Join-Path $ClaudeBin 'python3') -Force -ErrorAction SilentlyContinue; Remove-Item (Join-Path $AddedDir 'python3') }
