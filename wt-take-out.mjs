@@ -8,7 +8,7 @@
 // taken out. It never prints a secret, and never puts one into a command line.
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -135,7 +135,7 @@ export async function out({ dry = false } = {}) {
 	const sp = join(C, 'settings.json'), cfg = json(sp);
 	if (cfg) {
 		const old = was && 'settings.json' in was.files ? copyOf('settings.json') : null, oldCfg = old ? JSON.parse(String(old)) : {}, next = settingsWithoutUs(cfg, ours, oldCfg);
-		if (old && same(next, oldCfg)) put(sp, old); else if (was && !old && !Object.keys(next).length) drop(sp); else if (!same(next, cfg)) { put(sp, `${JSON.stringify(next, null, 2)}\n`); if (was) kept.push(sp); }
+		if (old && same(next, oldCfg)) put(sp, old); else if (!old && !Object.keys(next).length) drop(sp); else if (!same(next, cfg)) { put(sp, `${JSON.stringify(next, null, 2)}\n`); if (was) kept.push(sp); }
 	} else if (existsSync(sp)) throw new Stop('unknown', 'settings.json cannot be read, so nothing was changed in it');
 
 	// 5. Our files in ~/.claude. Changed since = the person's; without a hash in the record, the time of the last set-up decides.
@@ -152,6 +152,9 @@ export async function out({ dry = false } = {}) {
 	// what our files wrote while they worked, and what the set-up wrote beside the record
 	const loose = [...walk(join(C, 'state')).map((r) => `state/${r}`), ...names(join(C, 'hooks')).filter((n) => /^(\.cacp-.*|.*\.log)$/.test(n)).map((n) => `hooks/${n}`), ...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`), '.device-id', 'wikitata_env.sh'];
 	for (const r of loose) if (!(was && r in was.files)) drop(join(C, r)); else back(r);
+	// links to our files, which the rules put where commands are found
+	const bin = join(H, '.local/bin');
+	for (const n of names(bin)) { const p = join(bin, n); try { if (lstatSync(p).isSymbolicLink() && slash(readlinkSync(p)).startsWith(`${slash(C)}/`) && files.has(slash(readlinkSync(p)).slice(slash(C).length + 1)) && did(`remove ${p}`)) unlinkSync(p); } catch { /* gone already */ } }
 	// folders that are empty now and were not here before
 	const had = new Set(Object.keys(was?.files ?? {}).flatMap((f) => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))));
 	const empty = (d, r) => { let n = names(d); for (const x of n) { const p = join(d, x), q = r ? `${r}/${x}` : x; if (!CLAUDES.test(q) && lstatSync(p).isDirectory()) empty(p, q); } if (r && !had.has(r) && !names(d).length && did(`remove ${d}`)) rmdirSync(d); };

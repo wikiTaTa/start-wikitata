@@ -1,12 +1,12 @@
 // node --test take-out.test.mjs : wt-take-out.mjs in a made-up home. A made-up user and job name: this computer's own keychain and jobs are never asked.
 import { test } from 'node:test'; import assert from 'node:assert/strict'; import { spawnSync } from 'node:child_process'; import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { dirname, join, relative } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { dirname, join, relative } from 'node:path';
 import { settingsWithoutUs, shellWithoutUs } from './wt-take-out.mjs';
 const SCRIPT = new URL('./wt-take-out.mjs', import.meta.url).pathname, sha = (t) => createHash('sha256').update(t).digest('hex');
 const put = (h, f, t) => { mkdirSync(dirname(join(h, f)), { recursive: true }); writeFileSync(join(h, f), t); };
 const all = (h, d = h, o = {}) => { for (const n of readdirSync(d, { withFileTypes: true })) { const p = join(d, n.name); if (n.isDirectory()) { o[relative(h, p) + '/'] = ''; all(h, p, o); } else o[relative(h, p)] = readFileSync(p, 'utf8'); } return o; };
 const go = (h, ...a) => spawnSync(process.execPath, [SCRIPT, ...a], { encoding: 'utf8', env: { HOME: h, USER: 'wt-nobody-test', PATH: '/usr/bin:/bin', WT_SEAT_TEST_ENDPOINTS: '1' } });
-const home = (own) => { const h = mkdtempSync(join(tmpdir(), 'wt-out-')); mkdirSync(join(h, '.local/share'), { recursive: true }); mkdirSync(join(h, 'Library')); put(h, 'work/letter.txt', 'mine'); put(h, '.claude/projects/p/chat.jsonl', 'a chat'); put(h, '.claude.json', '{}'); for (const [f, t] of Object.entries(own ?? {})) put(h, f, t); return h; };
+const home = (own) => { const h = mkdtempSync(join(tmpdir(), 'wt-out-')); mkdirSync(join(h, '.local/share'), { recursive: true }); mkdirSync(join(h, '.local/bin')); symlinkSync(join(h, 'work/letter.txt'), join(h, '.local/bin/own')); mkdirSync(join(h, 'Library')); put(h, 'work/letter.txt', 'mine'); put(h, '.claude/projects/p/chat.jsonl', 'a chat'); put(h, '.claude.json', '{}'); for (const [f, t] of Object.entries(own ?? {})) put(h, f, t); return h; };
 const HOOK = (h, f) => ({ type: 'command', command: `"/usr/local/bin/node" ${h}/.claude/hooks/${f}` });
 /** What the set-up puts in, as the real one does it. */
 function rules(h, { hashes = true, half = false } = {}) {
@@ -14,6 +14,7 @@ function rules(h, { hashes = true, half = false } = {}) {
 	for (const [f, t] of Object.entries(files)) put(h, `.claude/${f}`, t);
 	put(h, '.claude/hooks/.cacp-user', 'ada'); put(h, '.claude/bootstrap/wt-golden-bootstrap.mjs', 'boot'); put(h, '.claude/.device-id', 'd1'); put(h, '.claude/wikitata_env.sh', 'export WT_USER=ada'); put(h, '.wt-connect-backups/20261230-230345/z', 'z'); put(h, 'wt-connect-20261230-230345.log', 'log');
 	const zsh = join(h, '.zshrc'), e = `${h}/.claude/wikitata_env.sh`; writeFileSync(zsh, `${existsSync(zsh) ? readFileSync(zsh, 'utf8') : ''}\n[ -f "${e}" ] && source "${e}"\n`);
+	mkdirSync(join(h, '.local/bin'), { recursive: true }); symlinkSync(join(h, '.claude/bin/count'), join(h, '.local/bin/count'));
 	if (half) return;
 	const sp = join(h, '.claude/settings.json'), s = existsSync(sp) ? JSON.parse(readFileSync(sp, 'utf8')) : {};
 	s.hooks ??= {}; (s.hooks.Stop ??= []).push({ hooks: [HOOK(h, 'guard.mjs')] }); (s.hooks.SessionStart ??= []).push({ hooks: [{ type: 'command', command: `node ${h}/.claude/bootstrap/wt-golden-bootstrap.mjs --session-start` }] });
