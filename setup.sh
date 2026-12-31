@@ -212,14 +212,16 @@ app_step() {
       if ! apple_tools; then
         say_app ask apple        # Apple's own window opens now; the person answers it there
         xcode-select --install || true
-        sleep 3; i=""
-        until apple_ready; do
-          # Measured Dec 30 2026 on macOS 14: these files appear when the person has agreed. From then on Apple downloads and installs, and
-          # nobody has to press anything: `ask` is taken back.
-          [ -z "$i" ] && ls /Library/Updates/*/CLTools_* >/dev/null 2>&1 && { i=1; say_app ask ""; }
+        sleep 3; i=""; con=0
+        # Measured Dec 30 2026 on macOS 14: these files appear when the person has agreed, and are gone when the install has ended. Between
+        # the two nobody has to press anything, so `ask` is taken back. git starts some seconds before the end; `con` is for files left behind.
+        until apple_ready && { ! ls /Library/Updates/*/CLTools_* || [ "$con" -ge 60 ]; }; do
+          [ -z "$i" ] && ls /Library/Updates/*/CLTools_* && { i=1; say_app ask ""; }
+          apple_ready && con=$((con + 1))
           pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_ready || app_no cancelled "Apple's window was closed"; }
           sleep 2
         done
+        sleep 2; pkill -f 'Install Command Line Developer Tools.app'   # only "The software was installed" is left in it
         added apple-tools
       fi
       app_ok ;;
