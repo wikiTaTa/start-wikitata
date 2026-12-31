@@ -20,6 +20,24 @@ set -uo pipefail
 export -n WT_JWT WT_ACTIVATION_TOKEN 2>/dev/null || true   # the sign-in stays in this shell: no program we start gets it in its environment
 WT_BASE="${WT_BASE:-https://start.wikitata.com}"
 
+# --remove: takes wikiTaTa's rules, checks and sign-in off this computer; what was here before comes back. Node, Claude Code and packages stay.
+#   curl -fsSL https://start.wikitata.com/onboard-linux.sh | bash -s -- --remove
+if [ "${1:-}" = --remove ]; then
+  # Node came with nvm, which a shell started by a pipe does not load.
+  command -v node >/dev/null 2>&1 || { export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; }
+  command -v node >/dev/null 2>&1 || { echo "  Not done: Node is not on this computer, and taking wikiTaTa out needs it. Nothing was changed." >&2; exit 1; }
+  WT_OUT="$HOME/.local/share/wikitata/take-out.mjs"; mkdir -p "$(dirname "$WT_OUT")"
+  curl -fsSL --max-time 30 "${WT_BASE:-https://start.wikitata.com}/wt-take-out.mjs" -o "${WT_OUT%.mjs}-new.mjs" && node --check "${WT_OUT%.mjs}-new.mjs" && mv "${WT_OUT%.mjs}-new.mjs" "$WT_OUT"
+  rm -f "${WT_OUT%.mjs}-new.mjs"
+  [ -f "$WT_OUT" ] || { echo "  This computer could not reach wikiTaTa. Check the internet connection, then try again." >&2; exit 1; }
+  if WT_SAID="$(node "$WT_OUT" out)"; then
+    echo "  wikiTaTa is off this computer. Your files, chats and cards are all still there."
+    printf '%s\n' "$WT_SAID" | sed -n -e 's/^wt:kept=/  You changed this, so it stays: /p' -e 's/^wt:copies=/  Copies: /p' -e 's/^wt:unsent=/  Not sent to wikiTaTa, kept for you: /p'
+    rm -f "$WT_OUT"; rmdir "$(dirname "$WT_OUT")" 2>/dev/null; exit 0
+  fi
+  echo "  Not done: $(printf '%s\n' "$WT_SAID" | sed -n 's/^wt:detail=//p')." >&2; exit 1
+fi
+
 # Nothing ends in silence (task 6ba010b2): the whole set-up below is one try. When a step that later steps need did not work it stops,
 # says why, and tries again in the SAME run, because a setup code works once. What is done already is passed over.
 until WT_AGAIN="$(curl -fsSL --max-time 30 "$WT_BASE/wt-again.sh")" && [ -n "$WT_AGAIN" ]; do
@@ -581,6 +599,10 @@ step_header "Connect Claude to wikiTaTa" \
 # installs the golden bundle (the one seed, install-golden-bootstrap.mjs) and turns guard enforcement on.
 WT_BASE="${WT_BASE:-https://start.wikitata.com}"
 WT_CONNECT="$WT_CONFIG_DIR/wt-connect.sh"
+# What is here now, written down once before the rules go in, so that `onboard-linux.sh --remove` can bring it back.
+WT_OUT="$HOME/.local/share/wikitata/take-out.mjs"; mkdir -p "$(dirname "$WT_OUT")"
+retry 3 5 curl -fsSL --max-time 30 "$WT_BASE/wt-take-out.mjs" -o "$WT_OUT" 2>/dev/null || die "wikiTaTa's rules and checks could not be downloaded" offline
+node "$WT_OUT" before || die "The list of what was on this computer before could not be written" space
 if retry 3 5 curl -fsSL --max-time 30 "$WT_BASE/wt-connect.sh" -o "$WT_CONNECT" 2>/dev/null; then
   if WT_BASE="$WT_BASE" WT_WIZARD=1 bash "$WT_CONNECT" "$WT_USERNAME"; then
     ok "wikiTaTa MCP + golden bundle installed (status=parity)"
@@ -755,7 +777,7 @@ if [ -z "$WT_DEVICE_ID" ]; then
   printf "  ${Y}${BD}%s${RST}\n" "$VERDICT_LINE"
 else
 
-VERIFY_URL="${WT_MCP_BASE}/health/first-connect?user=${WT_USERNAME}&device=${WT_DEVICE_ID}"
+VERIFY_URL="${WT_MCP_BASE}/health/first-connect?user=$(node -p 'encodeURIComponent(process.argv[1])' "$WT_USERNAME")&device=${WT_DEVICE_ID}"
 VERIFY_RESP=""
 info "Contacting ${WT_MCP_BASE} ..."
 # NOTE: curl WITHOUT -f — a 404 verdict (device not recognized) carries its
