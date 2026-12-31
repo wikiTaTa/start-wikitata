@@ -316,7 +316,7 @@ function Step-connect {
 function Step-hello {
   $con = if ((Invoke-Native { claude mcp list } | Out-String) -match '(?m)^claude\.ai ([^:]+): https://mcp\.wikitata\.com/mcp') { 'claude_ai_' + ($Matches[1] -replace '[^A-Za-z0-9_-]', '_') } else { 'wikitata' }
   Push-Location $env:USERPROFILE
-  try { $lines = @($null | & claude -p 'Hello. Please start wikiTaTa, and wait for it if it is still connecting.' --output-format stream-json --verbose --allowedTools "mcp__${con}__wt_session_start"); $rc = $LASTEXITCODE } finally { Pop-Location }
+  try { $lines = @($null | & claude -p 'Hello. Please start wikiTaTa, and wait for it if it is still connecting. Then greet me in two or three short, friendly sentences: that Claude and wikiTaTa work together on this computer now, and one thing I could ask you first. I just set this up and cannot answer here, so ask me nothing, run no further checks, and leave out everything technical.' --output-format stream-json --verbose --allowedTools "mcp__${con}__wt_session_start"); $rc = $LASTEXITCODE } finally { Pop-Location }
   if ($rc -ne 0) { Stop-Step 'unknown' "claude -p $rc" }
   $ids = @(); $back = $false; $text = ''
   foreach ($l in $lines) {
