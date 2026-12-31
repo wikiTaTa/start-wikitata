@@ -10,7 +10,7 @@ const home = (own) => { const h = mkdtempSync(join(tmpdir(), 'wt-out-')); mkdirS
 const HOOK = (h, f) => ({ type: 'command', command: `"/usr/local/bin/node" ${h}/.claude/hooks/${f}` });
 /** What the set-up puts in, as the real one does it. */
 function rules(h, { hashes = true, half = false } = {}) {
-	const files = { 'hooks/guard.mjs': 'guard', 'hooks/lib/x.mjs': 'x', 'skills/wt-lanes/SKILL.md': 'lanes', 'bin/count': 'c' };
+	const files = { 'hooks/guard.mjs': 'guard', 'hooks/lib/x.mjs': "mkdir('.claude/state/seen'); touch('.claude/state/seen-' + id)", 'skills/wt-lanes/SKILL.md': 'lanes', 'bin/count': 'c' };
 	for (const [f, t] of Object.entries(files)) put(h, `.claude/${f}`, t);
 	put(h, '.claude/hooks/.cacp-user', 'ada'); put(h, '.claude/bootstrap/wt-golden-bootstrap.mjs', 'boot'); put(h, '.claude/.device-id', 'd1'); put(h, '.claude/wikitata_env.sh', 'export WT_USER=ada'); put(h, '.wt-connect-backups/20261230-230345/z', 'z'); put(h, 'wt-connect-20261230-230345.log', 'log');
 	const zsh = join(h, '.zshrc'), e = `${h}/.claude/wikitata_env.sh`; writeFileSync(zsh, `${existsSync(zsh) ? readFileSync(zsh, 'utf8') : ''}\n[ -f "${e}" ] && source "${e}"\n`);
@@ -21,7 +21,7 @@ function rules(h, { hashes = true, half = false } = {}) {
 	s.env = { ...s.env, WT_ONE: '1' }; s._wtCoreEnvKeys = ['WT_ONE']; s.permissions = { ...s.permissions, allow: [...(s.permissions?.allow ?? []), 'Bash(ls:*)'] }; s._wtCorePermissions = { allow: ['Bash(ls:*)'] };
 	writeFileSync(sp, JSON.stringify(s, null, 2)); put(h, '.claude/CLAUDE.md', 'wikiTaTa rules');
 	const git = (...a) => spawnSync('git', ['config', '--global', ...a], { env: { HOME: h, PATH: '/usr/bin:/bin' }, encoding: 'utf8' }), prev = git('--get', 'commit.gpgsign').stdout.trim() || null; git('gpg.format', 'ssh'); git('commit.gpgsign', 'true');
-	put(h, 'Library/LaunchAgents/com.wikitata.wttest-nobody.plist', `<string>${h}/.claude/bin/count</string>`); put(h, '.wikitata/journal/state.json', '{"writes_waiting":0}'); put(h, '.claude/state/seen', '1');
+	put(h, 'Library/LaunchAgents/com.wikitata.wttest-nobody.plist', `<string>${h}/.claude/bin/count</string>`); put(h, '.wikitata/journal/state.json', '{"writes_waiting":0}'); put(h, '.claude/state/seen', '1'); put(h, '.claude/state/seen-12345678-1234-1234-1234-123456789abc', '1');
 	put(h, '.claude/state/golden-installed.json', JSON.stringify({ files: Object.keys(files), ...(hashes ? { file_sha256: Object.fromEntries(Object.entries(files).map(([f, t]) => [f, sha(t)])) } : {}), applied_at: new Date().toISOString(), claude_md: { sha256: sha('wikiTaTa rules') }, managed_git_config: { 'gpg.format': { value: 'ssh', previous: null }, 'commit.gpgsign': { value: 'true', previous: prev } } }));
 }
 const OWN = (h) => ({ '.claude/settings.json': '{ "model": "opus",\n  "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "say done" } ] } ] }, "permissions": { "allow": ["Bash(git status)"] }, "env": { "MY": "1" } }\n', '.claude/CLAUDE.md': 'my own rules\n', '.claude/hooks/guard.mjs': 'my own guard', '.claude/hooks/mine.sh': 'mine', '.claude/skills/mine/SKILL.md': 'mine', '.gitconfig': '[user]\n\tname = Ada\n[commit]\n\tgpgsign = false\n', '.zshrc': 'alias ll="ls -l"\n', '.wikitata/notes.txt': 'was here' });
@@ -50,12 +50,43 @@ test('a check of ours that is just ending is waited for, one that does not end i
 	await new Promise((r) => setTimeout(r, 400)); const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); await new Promise((x) => setTimeout(x, 300));
 	assert.ok(!existsSync(join(h, '.wikitata/journal')), 'nothing written afterwards'); assert.equal(a.exitCode, 0); assert.equal(b.signalCode, 'SIGKILL'); assert.equal(c.exitCode ?? c.signalCode, null); c.kill();
 });
-test('work that still waits to be saved: nothing is taken out', () => {
-	const h = home(); go(h, 'before'); rules(h); put(h, '.claude/hooks/lib/journal.mjs', ''); put(h, '.wikitata/journal/state.json', '{"writes_waiting":3}'); const was = all(h), r = go(h, 'out');
-	assert.equal(r.status, 1); assert.match(r.stdout, /wt:why=offline\nwt:detail=3 pieces/); assert.deepEqual(all(h), was);
+/** The journal's own counting, as hooks/lib/journal.mjs does it; `replay` sends nothing here. */
+const JOURNAL = (exit = 0) => `import { readdirSync, readFileSync } from 'node:fs'; import { join } from 'node:path';
+export function scanJournal(dir) { const r = { waiting: [], acked: new Set(), dead: new Set(), held: new Set() }; let n = []; try { n = readdirSync(dir).filter((x) => x.endsWith('.jsonl')); } catch { return r; }
+	for (const f of n) { const puts = new Map(), shut = new Set(); for (const l of readFileSync(join(dir, f), 'utf8').split('\\n')) { let o; try { o = JSON.parse(l); } catch { continue; } if (o.t === 'put') puts.set(o.client_uuid, o); else { shut.add(o.client_uuid); r[{ ack: 'acked', dead: 'dead', held: 'held' }[o.t]].add(o.client_uuid); } } r.waiting.push(...[...puts.values()].filter((p) => !shut.has(p.client_uuid))); } return r; }
+if (process.argv[2] === 'replay') process.exit(${exit});`;
+const line = (t, id) => `${JSON.stringify({ t, client_uuid: id, payload: 'my words' })}\n`;
+for (const [name, files, exit] of [['a write that was never answered, and the state file says 0', { 'a.jsonl': line('put', 1), 'state.json': '{"writes_waiting":0}' }], ['the state file is gone', { 'a.jsonl': line('put', 1) }], ['the state file cannot be read', { 'a.jsonl': line('put', 1), 'state.json': '{ bro' }], ['a write left in the settled folder', { 'settled/a.jsonl': line('put', 1), 'b.jsonl': '' }], ['the state file counts more than the journal', { 'a.jsonl': line('put', 1) + line('ack', 1), 'state.json': '{"writes_waiting":3}' }]])
+	test(`work that still waits (${name}): it stops before the first change`, () => {
+		const h = home(OWN()); go(h, 'before'); rules(h); put(h, '.claude/hooks/lib/journal.mjs', JOURNAL(exit)); rmSync(join(h, '.wikitata/journal'), { recursive: true }); for (const [f, t] of Object.entries(files)) put(h, `.wikitata/journal/${f}`, t);
+		const was = all(h), r = go(h, 'out'); assert.equal(r.status, 1); assert.match(r.stdout, /wt:why=offline\nwt:detail=\d pieces/); assert.deepEqual(all(h), was);
+	});
+for (const [name, text, exit, lib] of [['a refused write', line('put', 1) + line('dead', 1), 0, true], ['a write held for the person', line('put', 1) + line('held', 1), 0, true], ['a replay that ended with an error', line('put', 1) + line('ack', 1), 1, true], ['a line cut off by a crash', line('put', 1) + line('ack', 1) + '{"t":"pu', 0, true], ['no journal program any more', line('put', 1), 0, false]])
+	test(`words that wikiTaTa never got (${name}): they are kept, and the place is named`, () => {
+		const h = home(); go(h, 'before'); rules(h); if (lib) put(h, '.claude/hooks/lib/journal.mjs', JOURNAL(exit)); put(h, '.wikitata/journal/a.jsonl', text);
+		const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); const to = /wt:unsent=(.*)/.exec(r.stdout)[1]; assert.equal(readFileSync(join(to, 'a.jsonl'), 'utf8'), text); assert.ok(!existsSync(join(h, '.wikitata')));
+	});
+test('everything was sent: no copy is left behind', () => { const h = home(); go(h, 'before'); rules(h); put(h, '.claude/hooks/lib/journal.mjs', JOURNAL()); put(h, '.wikitata/journal/a.jsonl', line('put', 1) + line('ack', 1)); const r = go(h, 'out'); assert.equal(r.stdout.match(/wt:unsent/), null); assert.ok(!existsSync(join(h, '.local/share/wikitata/taken-out/')) || !readdirSync(join(h, '.local/share/wikitata/taken-out')).length || !/not-sent/.test(Object.keys(all(h)).join())); });
+for (const [name, why, breakIt] of [
+	['settings.json cannot be read', 'unknown', (h) => put(h, '.claude/settings.json', '{ broken')],
+	['the record cannot be read', 'unknown', (h) => put(h, '.claude/state/golden-installed.json', '{ broken')],
+	['the list cannot be read', 'unknown', (h) => put(h, '.local/share/wikitata/before/list.json', '{ broken')],
+	['an earlier copy is not whole', 'changed', (h) => put(h, '.local/share/wikitata/before/claude/CLAUDE.md', 'half')],
+	['a folder cannot be written', 'permission', (h) => chmodSync(join(h, '.claude/skills/wt-lanes'), 0o500)],
+	['the shell file cannot be written', 'permission', (h) => chmodSync(join(h, '.zshrc'), 0o400)],
+]) test(`it cannot go through to the end (${name}): it stops before the first change, and the server hears nothing`, () => {
+	const h = home(OWN()); go(h, 'before'); rules(h); put(h, '.claude/hooks/lib/seat-rpc.mjs', `import { writeFileSync } from 'node:fs'; export const seatRpc = async () => writeFileSync('${h}/told', '');`); breakIt(h);
+	const was = all(h), r = go(h, 'out'); assert.equal(r.status, 1, r.stdout); assert.match(r.stdout, new RegExp(`wt:why=${why}\\nwt:detail=.*nothing was changed`)); assert.deepEqual(all(h), was); chmodSync(join(h, '.claude/skills/wt-lanes'), 0o700);
 });
-test('settings.json that cannot be read: no file of ours goes, so no hook is left without its file', () => {
-	const h = home(); go(h, 'before'); rules(h); writeFileSync(join(h, '.claude/settings.json'), '{ broken'); const r = go(h, 'out'); assert.equal(r.status, 1); assert.ok(existsSync(join(h, '.claude/hooks/guard.mjs')));
+test('a file of ours that nobody changes and nobody may write does not hold it up', () => { const h = home({ '.ssh/config': 'Host a\n' }); chmodSync(join(h, '.ssh/config'), 0o400); go(h, 'before'); rules(h); assert.equal(go(h, 'out').status, 0); });
+test('the server hears it once, when the parts are out and the sign-in and the record are still there; what the call writes goes too', () => {
+	const h = home(OWN()), was = all(h); go(h, 'before'); rules(h);
+	put(h, '.claude/hooks/lib/seat-rpc.mjs', `import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'; const C = '${h}/.claude/'; export const seatRpc = async (fn, a) => { appendFileSync('${h}/told', JSON.stringify([fn, a.p_device, existsSync(C + 'hooks/lib/x.mjs'), existsSync(C + 'state/golden-installed.json')]) + '\\n'); mkdirSync(C + 'state', { recursive: true }); writeFileSync(C + 'state/seen-by-call', ''); };`);
+	const g = JSON.parse(readFileSync(join(h, '.claude/state/golden-installed.json'), 'utf8')); g.files.push('hooks/lib/seat-rpc.mjs'); put(h, '.claude/state/golden-installed.json', JSON.stringify(g));
+	const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(readFileSync(join(h, 'told'), 'utf8'), '["wt_setup_parts_taken_out","d1",false,true]\n'); const now = all(h); delete now.told; delete now['.local/share/wikitata/']; assert.deepEqual(now, was);
+});
+test('what our code does not name in ~/.claude/state and in the hooks folder stays, with and without a list', () => {
+	for (const list of [true, false]) { const h = home(); if (list) go(h, 'before'); rules(h); put(h, '.claude/state/my-notes.txt', 'mine'); put(h, '.claude/hooks/mine.log', 'mine'); put(h, '.claude/bootstrap/mine.txt', 'mine'); const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); const n = all(h); for (const f of ['state/my-notes.txt', 'hooks/mine.log', 'bootstrap/mine.txt']) assert.equal(n[`.claude/${f}`], 'mine', `${f} ${list}`); assert.ok(!('.claude/state/seen' in n)); }
 });
 test('an older computer without the list: only what the record names goes, each with a copy', () => {
 	const h = home(OWN()); rules(h); put(h, '.claude/state/other', 'x'); const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); const n = all(h), copies = /wt:copies=(.*)/.exec(r.stdout)[1];

@@ -4,21 +4,25 @@
 //   node wt-take-out.mjs out [--dry]   takes out what wikiTaTa put here; --dry only says what it would do
 // The law: what was here before comes back as it was, what the person changed since stays, and nothing that is not ours is touched:
 // no chat, no project, no sign-in of Claude, no connector of the Claude account. It can run again after it stopped half way.
-// Answers are `wt:key=value` lines: wt:kept=<path> for a file that stays because the person changed it; wt:why= and exit 1 when nothing was
+// Answers are `wt:key=value` lines: wt:kept=<path> for a file that stays because the person changed it, wt:unsent=<path>
+// for words of the person that wikiTaTa never got; wt:why= and exit 1 when nothing was
 // taken out. It never prints a secret, and never puts one into a command line.
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const WIN = process.platform === 'win32', MAC = process.platform === 'darwin', H = homedir(), C = join(H, '.claude');
+const WIN = process.platform === 'win32', MAC = process.platform === 'darwin', LINUX = process.platform === 'linux', H = homedir(), C = join(H, '.claude');
 export const HOME_DIR = WIN ? join(process.env.LOCALAPPDATA || join(H, 'AppData/Local'), 'wikitata') : join(H, '.local/share/wikitata');
 const B = join(HOME_DIR, 'before'), LIST = join(B, 'list.json');
 const KEYCHAIN = ['WT_CACP_TOKEN', 'wt-selfheal-token', 'WT_SEAT_SIGNING_KEY'];
 const APPDATA = join(process.env.APPDATA || join(H, 'AppData/Roaming'), 'wikitata'), PROGRAMDATA = join(process.env.PROGRAMDATA || 'C:/ProgramData', 'wikitata');
 const WIN_FILES = [join(APPDATA, 'wt-cacp.dpapi'), join(APPDATA, 'WT_SEAT_SIGNING_KEY.dpapi'), join(PROGRAMDATA, 'selfheal-token.dpapi'), join(PROGRAMDATA, 'selfheal.json')];
+/** Linux without a keyring: this computer's sign-in in a file only the person can read (onboard-linux.sh). */
+const LINUX_FILES = [join(H, '.config/wikitata/cacp-token')];
+const BOOT = 'bootstrap/wt-golden-bootstrap.mjs', ENV_FILE = 'wikitata_env.sh';
 const WIN_JOBS = ['wikitata-selfheal'];
 /** The key the rules use for "push over the address that may write" (PUSH_REWRITE_KEY in wt-golden-bootstrap.mjs). */
 const PUSH_KEY = 'url.git@github.com:.pushInsteadOf';
@@ -44,9 +48,9 @@ function walk(root, skip = () => false, at = root, out = []) {
 	return out;
 }
 const names = (d) => { try { return readdirSync(d); } catch { return []; } };
-const inKeychain = (s) => MAC && run('/usr/bin/security', ['find-generic-password', '-a', process.env.USER || '', '-s', s]).status === 0;
+const inKeychain = (s) => LINUX ? run('secret-tool', ['lookup', 'service', 'wikitata', 'key', s], { stdio: ['ignore', 'ignore', 'ignore'] }).status === 0 : MAC && run('/usr/bin/security', ['find-generic-password', '-a', process.env.USER || '', '-s', s]).status === 0;
 const ownMcp = () => !!json(join(H, '.claude.json'))?.mcpServers?.wikitata;
-const jobsDir = join(H, 'Library/LaunchAgents');
+const jobsDir = join(H, 'Library/LaunchAgents'), unitsDir = join(H, '.config/systemd/user');
 
 // ── before ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 export function before() {
@@ -54,7 +58,7 @@ export function before() {
 	// rules that are here already came another way: there is no "before" to go back to, and the list says so
 	const had = existsSync(join(C, 'state/golden-installed.json'));
 	const list = { v: 1, at: new Date().toISOString(), had, claude: existsSync(C), files: {}, shared: {}, home: names(H).filter((n) => OURS_HOME.test(n)).flatMap((n) => (lstatSync(join(H, n)).isDirectory() ? walk(join(H, n)).map((r) => `${n}/${r}`) : [n])),
-		jobs: names(jobsDir), jobsDir: existsSync(jobsDir), keychain: KEYCHAIN.filter(inKeychain), win: WIN ? WIN_FILES.filter(existsSync) : [], mcp: ownMcp() };
+		jobs: names(LINUX ? unitsDir : jobsDir), jobsDir: existsSync(jobsDir), keychain: KEYCHAIN.filter(inKeychain), win: (WIN ? WIN_FILES : LINUX ? LINUX_FILES : []).filter(existsSync), mcp: ownMcp() };
 	mkdirSync(B, { recursive: true, mode: 0o700 });
 	const keep = (from, name) => { const b = read(from); if (!b) return null; if (b.length <= BIG) { const to = join(B, name); mkdirSync(dirname(to), { recursive: true, mode: 0o700 }); copyFileSync(from, to); } return sha(b); };
 	for (const r of walk(C, (p) => CLAUDES.test(p))) list.files[r] = keep(join(C, r), `claude/${r}`);
@@ -108,6 +112,37 @@ async function quiet(files) {
 // ── out ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 class Stop extends Error { constructor(why, detail) { super(detail); this.why = why; } }
 
+/** Everything that can stop the run is looked at here, before the first change. */
+function lookFirst(was, g) {
+	const sp = join(C, 'settings.json'), record = join(C, 'state/golden-installed.json'), stop = (why, what) => { throw new Stop(why, `${what}, so nothing was changed`); };
+	if (existsSync(sp) && !json(sp)) stop('unknown', 'settings.json cannot be read');
+	if (existsSync(LIST) && !json(LIST)) stop('unknown', 'the list of what was here before cannot be read');
+	if (existsSync(record) && !json(record)) stop('unknown', 'the record of the rules cannot be read');
+	for (const [name, all] of was ? [['claude', was.files], ['home', was.shared]] : []) for (const [f, h] of Object.entries(all)) { const b = read(join(B, name, f)); if (h && b && sha(b) !== h) stop('changed', `the copy of ${f} is not whole`); }
+	// room for the copies, and the right to write where something changes
+	const J = join(H, '.wikitata/journal'), size = (root, skip) => walk(root, skip).reduce((n, r) => n + lstatSync(join(root, r)).size, 0);
+	mkdirSync(HOME_DIR, { recursive: true });
+	const disk = statfsSync(HOME_DIR); if (disk.bavail * disk.bsize < size(C, (r) => CLAUDES.test(r) || r === 'state') + size(J) + (20 << 20)) stop('space', 'there is no room for the copies');
+	const shell = SHARED.slice(1, 5).map((f) => join(H, f)).filter((f) => { const t = read(f)?.toString('utf8'); return t != null && shellWithoutUs(t) !== t; });
+	const jobs = names(jobsDir).some((n) => n.startsWith('com.wikitata.')) ? [jobsDir] : [];
+	const dirs = [HOME_DIR, C, ...walk(C, (r) => CLAUDES.test(r)).map((r) => dirname(join(C, r))), ...jobs, ...(shell.length ? [H] : [])];
+	for (const d of new Set(dirs)) { if (!existsSync(d)) continue; const t = join(d, `.wt-try-${process.pid}`); try { writeFileSync(t, ''); rmSync(t); } catch (e) { stop(e.code === 'ENOSPC' ? 'space' : 'permission', `${d} cannot be written`); } }
+	for (const f of [sp, join(C, 'CLAUDE.md'), ...shell, ...(Object.keys(g.managed_git_config ?? {}).length ? [join(H, '.gitconfig')] : [])]) if (existsSync(f)) try { closeSync(openSync(f, 'r+')); } catch { stop('permission', `${f} cannot be written`); }
+}
+
+/** The person's work that wikiTaTa has not got yet: { waits, kept }. kept = writes that were refused or held back, or a journal nobody can count. */
+async function unsent(dry) {
+	const J = join(H, '.wikitata/journal'), lib = join(C, 'hooks/lib/journal.mjs');
+	if (!walk(J).some((r) => !/^(state\.json|\.stuck\.json|\.replay\.lock.*)$/.test(r))) return { waits: 0, kept: false };
+	if (!existsSync(lib)) return { waits: 0, kept: true };
+	const sent = dry ? 0 : run(process.execPath, [lib, 'replay'], { timeout: 60_000 }).status, told = Number(json(join(J, 'state.json'))?.writes_waiting) || 0;
+	try { // counted in the journal itself: `replay` also ends well when another one is running and it sent nothing
+		const { scanJournal } = await import(pathToFileURL(lib).href), a = scanJournal(J), b = scanJournal(join(J, 'settled'));
+		const torn = names(J).filter((n) => n.endsWith('.jsonl')).some((n) => readFileSync(join(J, n), 'utf8').split('\n').some((l) => { if (!l.trim()) return false; try { JSON.parse(l); return false; } catch { return true; } }));
+		return { waits: Math.max(told, a.waiting.length + b.waiting.filter((w) => !a.acked.has(w.client_uuid)).length), kept: torn || sent !== 0 || a.dead.size + a.held.size + b.dead.size + b.held.size > 0 };
+	} catch { return { waits: told, kept: true }; } // it does not run: nobody can say, so it is kept
+}
+
 export async function out({ dry = false } = {}) {
 	const g = json(join(C, 'state/golden-installed.json')) ?? {}, list = json(LIST), kept = [];
 	const was = list && !list.had ? list : null; // null = an older computer: only what the record names goes, each with a copy
@@ -117,24 +152,26 @@ export async function out({ dry = false } = {}) {
 	const put = (p, bytes) => { if (did(`write ${p}`)) { const t = `${p}.wt-new`; writeFileSync(t, bytes, { mode: statSync(p, { throwIfNoEntry: false })?.mode }); renameSync(t, p); } };
 	const copyOf = (r) => read(join(B, 'claude', r));
 
-	// 1. Work that still waits to be saved is sent first. While some waits, nothing is taken out.
-	const journal = join(C, 'hooks/lib/journal.mjs');
-	if (existsSync(journal) && existsSync(join(H, '.wikitata/journal'))) {
-		if (!dry) run(process.execPath, [journal, 'replay'], { timeout: 60_000 });
-		const waits = Number(json(join(H, '.wikitata/journal/state.json'))?.writes_waiting ?? 0);
-		if (waits > 0) throw new Stop('offline', `${waits} pieces of work still wait to be saved`);
-	}
-	// 2. The server is told while the seat's own sign-in is still here, so nobody gets a message about missing parts. No answer is no obstacle.
-	if (!dry) try {
-		const { seatRpc } = await import(pathToFileURL(join(C, 'hooks/lib/seat-rpc.mjs')).href);
-		await seatRpc('wt_setup_parts_taken_out', { p_device: String(read(join(C, '.device-id')) ?? '').trim() }, { timeoutMs: 8000 });
-	} catch { /* an older server, or no sign-in left */ }
+	// 1. Before the first change: can it go through to the end, and does work still wait to be saved? While some waits, nothing is taken out.
+	lookFirst(was, g);
+	const work = await unsent(dry);
+	if (work.waits > 0) throw new Stop('offline', `${work.waits} pieces of work still wait to be saved, so nothing was taken out`);
+	// The call to the server needs our own code and this computer's sign-in: loaded now, made at the end, when it is true.
+	const device = String(read(join(C, '.device-id')) ?? '').trim();
+	const rpc = dry ? null : await import(pathToFileURL(join(C, 'hooks/lib/seat-rpc.mjs')).href).then((m) => m.seatRpc, () => null);
 
-	// Which files are ours.
+	// 2. Which files are ours.
 	const files = new Set(Array.isArray(g.files) ? g.files.map(slash) : []);
 	// A set-up that broke off before it wrote its record: what is new since the list, in the folders the rules use. It goes with a copy.
 	const broken = !!was && !files.size;
 	if (broken) for (const r of walk(C, (p) => CLAUDES.test(p))) if (RULES_DIRS.test(r) && !(r in was.files && was.files[r] === sha(readFileSync(join(C, r))))) files.add(r);
+	const ours = (cmd) => [...slash(cmd).matchAll(/\.claude\/([^"'\s]+)/g)].map((x) => x[1]).some((r) => files.has(r) || r === BOOT);
+	// What our files write while they work: a name is ours only when our own code names it. Everything else stays where it is.
+	const code = [...files, BOOT].filter((r) => /\.(m?js|sh|ps1|py)$/.test(r) || !/\.[a-z]+$/.test(r)).map((r) => read(join(C, r))).filter(Boolean).join('\n');
+	const written = (name) => { const stem = name.replace(/([0-9a-f]{8}-[0-9a-f]{4}-|\d{4,}).*$/i, ''); return stem.length > 3 && ['"', "'", '`', '/'].some((q) => code.includes(q + stem)); };
+	const LAST = ['state/golden-installed.json', '.device-id'], earlier = Object.fromEntries(LAST.map((r) => [r, copyOf(r)]));
+	const loose = () => [...walk(join(C, 'state')).map((r) => `state/${r}`).filter((r) => !CLAUDES.test(r) && !LAST.includes(r) && written(r.split('/')[1])), ...names(join(C, 'hooks')).filter((n) => /^\.cacp-/.test(n) || (/\.log$/.test(n) && written(n))).map((n) => `hooks/${n}`),
+		...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`).filter((r) => r === BOOT || written(r.split('/')[1])), ...(existsSync(join(C, ENV_FILE)) ? [ENV_FILE] : [])];
 
 	// 3. What runs by itself stops first: only jobs whose program is one of our files.
 	if (MAC) for (const n of names(jobsDir)) {
@@ -145,15 +182,20 @@ export async function out({ dry = false } = {}) {
 	}
 	if (MAC && was && !was.jobsDir && existsSync(jobsDir) && !names(jobsDir).length && did(`remove ${jobsDir}`)) rmdirSync(jobsDir);
 	if (WIN) for (const j of WIN_JOBS) if (run('schtasks', ['/Query', '/TN', j]).status === 0 && did(`stop ${j}`)) { run('schtasks', ['/End', '/TN', j]); run('schtasks', ['/Delete', '/F', '/TN', j]); }
+	if (LINUX) for (const n of names(unitsDir)) {
+		const p = join(unitsDir, n), t = String(read(p) ?? '');
+		if (!/^(wt|wikitata|com\.wikitata)[-.].+\.(service|timer)$/.test(n) || was?.jobs.includes(n) || ![`${C}/`, '%h/.claude/', '%h/.wikitata/', `${H}/.wikitata/`].some((d) => t.includes(d))) continue;
+		if (did(`stop ${n}`)) run('systemctl', ['--user', 'disable', '--now', n]);
+		drop(p);
+	}
 	if (!dry) await quiet(files);
 
 	// 4. settings.json, so that no hook is asked for any more when its file goes.
-	const ours = (cmd) => { const m = [...slash(cmd).matchAll(/\.claude\/([^"'\s]+)/g)].map((x) => x[1]); return m.some((r) => files.has(r) || r === 'bootstrap/wt-golden-bootstrap.mjs'); };
 	const sp = join(C, 'settings.json'), cfg = json(sp);
 	if (cfg) {
 		const old = was && 'settings.json' in was.files ? copyOf('settings.json') : null, oldCfg = old ? JSON.parse(String(old)) : {}, next = settingsWithoutUs(cfg, ours, oldCfg);
 		if (old && same(next, oldCfg)) put(sp, old); else if (!old && !Object.keys(next).length) drop(sp); else if (!same(next, cfg)) { put(sp, `${JSON.stringify(next, null, 2)}\n`); if (was) kept.push(sp); }
-	} else if (existsSync(sp)) throw new Stop('unknown', 'settings.json cannot be read, so nothing was changed in it');
+	}
 
 	// 5. Our files in ~/.claude. Changed since = the person's; without a hash in the record, the time of the last set-up decides.
 	const applied = Date.parse(g.applied_at ?? '') || 0;
@@ -166,17 +208,12 @@ export async function out({ dry = false } = {}) {
 		if (g.claude_md.sha256 && sha(readFileSync(md)) !== g.claude_md.sha256) { const to = join(C, 'CLAUDE.with-your-changes.md'); if (did(`rename CLAUDE.md`)) renameSync(md, to); kept.push(to); if (was && 'CLAUDE.md' in was.files) put(md, copyOf('CLAUDE.md')); }
 		else { aside('CLAUDE.md'); back('CLAUDE.md'); }
 	}
-	// what our files wrote while they worked, and what the set-up wrote beside the record
-	const loose = [...walk(join(C, 'state')).map((r) => `state/${r}`).filter((r) => !CLAUDES.test(r)), ...names(join(C, 'hooks')).filter((n) => /^(\.cacp-.*|.*\.log)$/.test(n)).map((n) => `hooks/${n}`), ...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`), '.device-id', 'wikitata_env.sh'];
-	for (const r of loose) if (!(was && r in was.files)) drop(join(C, r)); else back(r);
+	const tops = new Set([...files, ...loose(), ...LAST].filter((f) => f.includes('/')).map((f) => f.split('/')[0]));
+	const sweep = () => { for (const r of loose()) if (was && r in was.files) back(r); else drop(join(C, r)); };
+	sweep();
 	// links to our files, which the rules put where commands are found
 	const bin = join(H, '.local/bin');
 	for (const n of names(bin)) { const p = join(bin, n); try { if (lstatSync(p).isSymbolicLink() && slash(readlinkSync(p)).startsWith(`${slash(C)}/`) && files.has(slash(readlinkSync(p)).slice(slash(C).length + 1)) && did(`remove ${p}`)) unlinkSync(p); } catch { /* gone already */ } }
-	// folders that are empty now and were not here before
-	const had = new Set(Object.keys(was?.files ?? {}).flatMap((f) => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))));
-	const empty = (d, r) => { let n = names(d); for (const x of n) { const p = join(d, x), q = r ? `${r}/${x}` : x; if (!CLAUDES.test(q) && lstatSync(p).isDirectory()) empty(p, q); } if (r && !had.has(r) && !names(d).length && did(`remove ${d}`)) rmdirSync(d); };
-	const tops = new Set([...files, ...loose].filter((f) => f.includes('/')).map((f) => f.split('/')[0]));
-	for (const t of tops) if (existsSync(join(C, t))) empty(join(C, t), t);
 
 	// 6. git: a value that is still ours goes back to what it was.
 	const git = (...a) => run('git', ['config', '--global', ...a]);
@@ -189,7 +226,18 @@ export async function out({ dry = false } = {}) {
 	// 7. Our own entry in Claude Code, never the connector of the Claude account.
 	if (ownMcp() && !(list?.mcp) && did('claude mcp remove wikitata')) run(WIN ? 'claude.exe' : 'claude', ['mcp', 'remove', 'wikitata', '-s', 'user']);
 
-	// 8. Our own folders and logs, then the sign-ins of this computer, last.
+	// 8. The person's words that wikiTaTa never got go to a place of their own before the journal goes.
+	if (work.kept) {
+		const from = join(H, '.wikitata/journal'), to = join(spare, 'not-sent');
+		if (did(`keep ${from}`)) { mkdirSync(spare, { recursive: true, mode: 0o700 }); cpSync(from, to, { recursive: true }); for (const r of walk(from)) if (sha(readFileSync(join(from, r))) !== sha(readFileSync(join(to, r)))) throw new Stop('space', 'the copy of the words that were not sent is not whole'); }
+		say('unsent', to);
+	}
+
+	// 9. The parts are out: now the server hears it, so nobody gets a message about missing parts. No answer is no obstacle.
+	if (rpc) try { await rpc('wt_setup_parts_taken_out', { p_device: device }, { timeoutMs: 8000 }); } catch { /* an older server, or no sign-in left */ }
+	if (!dry) sweep(); // the call may have written a line of its own
+
+	// 10. Our own folders and logs, then the sign-ins of this computer.
 	for (const n of names(H).filter((x) => OURS_HOME.test(x))) {
 		const p = join(H, n), mine = (list?.home ?? []).filter((r) => r === n || r.startsWith(`${n}/`));
 		if (!mine.length) { drop(p); continue; }
@@ -197,9 +245,21 @@ export async function out({ dry = false } = {}) {
 		for (const r of walk(p)) if (!mine.includes(`${n}/${r}`)) drop(join(p, r));
 		const bare = (d) => { for (const x of names(d)) if (lstatSync(join(d, x)).isDirectory()) { bare(join(d, x)); if (!names(join(d, x)).length && !dry) rmdirSync(join(d, x)); } }; bare(p);
 	}
-	for (const s of KEYCHAIN) if (MAC && !list?.keychain.includes(s) && inKeychain(s) && did(`keychain ${s}`)) run('/usr/bin/security', ['delete-generic-password', '-a', process.env.USER || '', '-s', s]);
-	if (WIN) { for (const f of WIN_FILES) if (!list?.win.includes(f)) drop(f); for (const d of [APPDATA, PROGRAMDATA]) if (existsSync(d) && !names(d).length && !dry) rmdirSync(d); }
+	for (const k of KEYCHAIN) {
+		if (list?.keychain.includes(k) || !inKeychain(k) || !did(`keychain ${k}`)) continue;
+		if (MAC) run('/usr/bin/security', ['delete-generic-password', '-a', process.env.USER || '', '-s', k]); else run('secret-tool', ['clear', 'service', 'wikitata', 'key', k]);
+	}
+	const own = WIN ? WIN_FILES : LINUX ? LINUX_FILES : [];
+	for (const f of own) if (!list?.win.includes(f)) drop(f);
+	for (const d of new Set(own.map((f) => dirname(f)))) if (existsSync(d) && !names(d).length && !dry) rmdirSync(d);
+
+	// 11. The list and the record go last: a run that broke off before this line starts anew with both.
 	drop(join(HOME_DIR, 'added/rules')); if (was) drop(B);
+	for (const r of LAST) if (existsSync(join(C, r))) { if (earlier[r]) put(join(C, r), earlier[r]); else drop(join(C, r)); }
+	// folders that are empty now and were not here before
+	const had = new Set(Object.keys(was?.files ?? {}).flatMap((f) => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'))));
+	const empty = (d, r) => { for (const x of names(d)) { const p = join(d, x), q = `${r}/${x}`; if (!CLAUDES.test(q) && lstatSync(p).isDirectory()) empty(p, q); } if (!had.has(r) && !names(d).length && did(`remove ${d}`)) rmdirSync(d); };
+	for (const t of tops) if (existsSync(join(C, t))) empty(join(C, t), t);
 	for (const k of kept) say('kept', k);
 	if (existsSync(spare)) say('copies', spare);
 }

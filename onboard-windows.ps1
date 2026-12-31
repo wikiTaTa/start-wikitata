@@ -342,7 +342,7 @@ function Step-remove {
     $said = @(& node $out out); $rc = $LASTEXITCODE
     $val = { param($k) "$(@($said | Where-Object { $_ -like "wt:$k=*" } | Select-Object -Last 1) -replace "^wt:$k=", '')" }
     if ($rc -ne 0) { $why = & $val 'why'; Stop-Step $(if ($why) { $why } else { 'unknown' }) (& $val 'detail') }
-    foreach ($l in $said) { if ($l -match '^wt:(kept|copies)=(.*)$') { Say-App $Matches[1] $Matches[2] } }
+    foreach ($l in $said) { if ($l -match '^wt:(kept|copies|unsent)=(.*)$') { Say-App $Matches[1] $Matches[2] } }
     Remove-Item $out -Force -ErrorAction SilentlyContinue
   }
   foreach ($n in 'git', 'node', 'python') { if (& $has $n) { Remove-Item (Join-Path $ToolDir $n) -Recurse -Force; Remove-Item (Join-Path $AddedDir $n) } }

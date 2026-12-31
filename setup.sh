@@ -287,7 +287,7 @@ app_step() {
         curl -fsSL --max-time 20 -o "$t/take-out.mjs" "${WT_BASE:-https://start.wikitata.com}/wt-take-out.mjs" && node --check "$t/take-out.mjs" && cp "$t/take-out.mjs" "$WT_HOME/take-out.mjs"   # the newest one; without a connection the one from the set-up
         [ -f "$WT_HOME/take-out.mjs" ] || app_no offline "wt-take-out.mjs"
         i="$(node "$WT_HOME/take-out.mjs" out)" || { con="$(sed -n 's/^wt:why=//p' <<<"$i" | tail -1)"; app_no "${con:-unknown}" "$(sed -n 's/^wt:detail=//p' <<<"$i" | tail -1)"; }
-        while IFS= read -r c; do case "$c" in wt:kept=*|wt:copies=*) printf '%s\n' "$c" >&3 ;; esac; done <<<"$i"
+        while IFS= read -r c; do case "$c" in wt:kept=*|wt:copies=*|wt:unsent=*) printf '%s\n' "$c" >&3 ;; esac; done <<<"$i"
         rm -f "$WT_HOME/take-out.mjs"
       fi
       if [ -f "$WT_ADDED/path" ]; then
