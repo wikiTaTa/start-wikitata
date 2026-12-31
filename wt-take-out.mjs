@@ -24,6 +24,8 @@ const WIN_FILES = [join(APPDATA, 'wt-cacp.dpapi'), join(APPDATA, 'WT_SEAT_SIGNIN
 const LINUX_FILES = ['apt.log', 'cacp-token', 'install.jsonl', 'ports.json', 'seat-audit-last.json', 'secrets', 'selfheal-token', 'selfheal.json', 'wt-connect.sh', 'wt-seat-verify.mjs'].map((f) => join(H, '.config/wikitata', f));
 const LINGER = `/var/lib/systemd/linger/${process.env.USER || process.env.LOGNAME || ''}`;
 const BOOT = 'bootstrap/wt-golden-bootstrap.mjs', ENV_FILE = 'wikitata_env.sh';
+/** Places in ~/.claude that only our own files write to. */
+const OUR_PLACES = ['code-index', 'wt-cloud', '.wt-sb-url'];
 const WIN_JOBS = ['wikitata-selfheal'];
 /** The key the rules use for "push over the address that may write" (PUSH_REWRITE_KEY in wt-golden-bootstrap.mjs). */
 const PUSH_KEY = 'url.git@github.com:.pushInsteadOf';
@@ -183,7 +185,8 @@ export async function out({ dry = false } = {}) {
 	};
 	const LAST = ['state/golden-installed.json', '.device-id'], earlier = Object.fromEntries(LAST.map((r) => [r, copyOf(r)]));
 	const loose = () => [...walk(join(C, 'state')).map((r) => `state/${r}`).filter((r) => !CLAUDES.test(r) && !LAST.includes(r) && written(r.split('/')[1])), ...names(join(C, 'hooks')).filter((n) => /^\.cacp-/.test(n) || (/\.log$/.test(n) && written(n))).map((n) => `hooks/${n}`),
-		...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`).filter((r) => r === BOOT || written(r.split('/')[1])), ...(existsSync(join(C, ENV_FILE)) ? [ENV_FILE] : [])];
+		...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`).filter((r) => r === BOOT || written(r.split('/')[1])), ...(existsSync(join(C, ENV_FILE)) ? [ENV_FILE] : []),
+		...OUR_PLACES.flatMap((n) => { const s = lstatSync(join(C, n), { throwIfNoEntry: false }); return !s ? [] : s.isDirectory() ? walk(join(C, n)).map((r) => `${n}/${r}`) : [n]; })];
 
 	// 3. What runs by itself stops first: only jobs whose program is one of our files.
 	if (MAC) for (const n of names(jobsDir)) {
