@@ -407,8 +407,8 @@ STEP=0; TOTAL=8; HOME_DIR="$HOME"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 step_header "Google Chrome" "The browser wikiTaTa and its helper extension are built and tested on"
-dim "Why: wikiTaTa runs in your browser, and the wikiTaTa browser helper is a Chrome"
-dim "     extension. Checking now means the rest of setup opens in the right place."
+dim "Why: we recommend Chrome. Claude's browser extension and the wikiTaTa browser"
+dim "     helper both work in it. You can say no and carry on with the browser you have."
 blank
 
 CHROME_DMG_URL="https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
