@@ -271,7 +271,7 @@ app_step() {
     hello)
       # The tool's full name depends on how wikiTaTa is connected: the account's connector, or our own entry.
       con="$(claude mcp list </dev/null 2>/dev/null | sed -n 's/^claude\.ai \(.*\): https:\/\/mcp\.wikitata\.com\/mcp.*/claude_ai_\1/p' | head -1 | tr -c 'A-Za-z0-9_\n-' _)"
-      cd "$HOME" && claude -p 'Hello. Please start wikiTaTa, and wait for it if it is still connecting.' --output-format stream-json --verbose --allowedTools "mcp__${con:-wikitata}__wt_session_start" </dev/null >"$t/hello" || app_no unknown "claude -p"
+      cd "$HOME" && claude -p 'Hello. Please start wikiTaTa, and wait for it if it is still connecting. Then greet me in two or three short, friendly sentences: that Claude and wikiTaTa work together on this computer now, and one thing I could ask you first. I just set this up and cannot answer here, so ask me nothing, run no further checks, and leave out everything technical.' --output-format stream-json --verbose --allowedTools "mcp__${con:-wikitata}__wt_session_start" </dev/null >"$t/hello" || app_no unknown "claude -p"
       node -e '
         const L=require("fs").readFileSync(process.argv[1],"utf8").split("\n").filter(Boolean).map(l=>{try{return JSON.parse(l)}catch{return {}}});
         const ids=new Set(), parts=m=>Array.isArray(m?.message?.content)?m.message.content:[];
