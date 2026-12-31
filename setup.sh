@@ -337,7 +337,8 @@ step_lines() {
   while IFS= read -r line; do case "$line" in
     wt:ask=apple)    echo -e "  ${ARROW}  ${BD}A window from Apple is open.${RST} It may be behind your other windows."
                      echo "     Press Install there, then agree to Apple's terms if you accept them. Nothing goes on until you answer it." ;;
-    wt:ask=claude)   echo -e "  ${ARROW}  ${BD}Claude waits for you in your browser.${RST} Say yes on its page, with your Claude account." ;;
+    wt:ask=claude)   echo -e "  ${ARROW}  ${BD}Claude waits for you in your browser.${RST} Say yes on its page, with your Claude account."
+                     echo "     Pressed Decline, or closed the page? Press Ctrl-C here, then Enter: the page opens again." ;;
     wt:ask=)         echo "     Thank you. Apple downloads and installs its tools now. Nothing to press until it is done." ;;
     wt:ask=wikitata) echo -e "  ${ARROW}  ${BD}wikiTaTa waits for you in your browser.${RST} Say yes on its page." ;;
     wt:*) printf '%s\n' "$line" >>"$1" ;;
