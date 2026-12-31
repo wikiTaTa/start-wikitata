@@ -61,7 +61,7 @@ export function before() {
 	// rules that are here already came another way: there is no "before" to go back to, and the list says so
 	const had = existsSync(join(C, 'state/golden-installed.json'));
 	const list = { v: 1, at: new Date().toISOString(), had, claude: existsSync(C), files: {}, shared: {}, home: names(H).filter((n) => OURS_HOME.test(n)).flatMap((n) => (lstatSync(join(H, n)).isDirectory() ? walk(join(H, n)).map((r) => `${n}/${r}`) : [n])),
-		jobs: names(LINUX ? unitsDir : jobsDir), jobsDir: existsSync(jobsDir), keychain: LINUX ? [] : KEYCHAIN.filter(inKeychain), win: WIN ? WIN_FILES.filter(existsSync) : [], linger: LINUX && existsSync(LINGER), mcp: ownMcp() };
+		places: OUR_PLACES.filter((n) => existsSync(join(C, n))), jobs: names(LINUX ? unitsDir : jobsDir), jobsDir: existsSync(jobsDir), keychain: LINUX ? [] : KEYCHAIN.filter(inKeychain), win: WIN ? WIN_FILES.filter(existsSync) : [], linger: LINUX && existsSync(LINGER), mcp: ownMcp() };
 	mkdirSync(B, { recursive: true, mode: 0o700 });
 	const keep = (from, name) => { const b = read(from); if (!b) return null; if (b.length <= BIG) { const to = join(B, name); mkdirSync(dirname(to), { recursive: true, mode: 0o700 }); copyFileSync(from, to); } return sha(b); };
 	for (const r of walk(C, (p) => CLAUDES.test(p))) list.files[r] = keep(join(C, r), `claude/${r}`);
@@ -183,10 +183,12 @@ export async function out({ dry = false } = {}) {
 		for (let t = name; (t = t.replace(/[^-]+-?$/, '')) && /^[a-z]+-[a-z]+.*-$/.test(t);) if (named(t)) return true;
 		return false;
 	};
+	// A place with one of our names that stood here before the first set-up is the person's, with everything in it.
+	const theirs = (n) => !!list?.places?.includes(n) || !!was && Object.keys(was.files).some((f) => f === n || f.startsWith(`${n}/`));
 	const LAST = ['state/golden-installed.json', '.device-id'], earlier = Object.fromEntries(LAST.map((r) => [r, copyOf(r)]));
 	const loose = () => [...walk(join(C, 'state')).map((r) => `state/${r}`).filter((r) => !CLAUDES.test(r) && !LAST.includes(r) && written(r.split('/')[1])), ...names(join(C, 'hooks')).filter((n) => /^\.cacp-/.test(n) || (/\.log$/.test(n) && written(n))).map((n) => `hooks/${n}`),
 		...walk(join(C, 'bootstrap')).map((r) => `bootstrap/${r}`).filter((r) => r === BOOT || written(r.split('/')[1])), ...(existsSync(join(C, ENV_FILE)) ? [ENV_FILE] : []),
-		...OUR_PLACES.flatMap((n) => { const s = lstatSync(join(C, n), { throwIfNoEntry: false }); return !s ? [] : s.isDirectory() ? walk(join(C, n)).map((r) => `${n}/${r}`) : [n]; })];
+		...OUR_PLACES.filter((n) => !theirs(n)).flatMap((n) => { const s = lstatSync(join(C, n), { throwIfNoEntry: false }); return !s ? [] : s.isDirectory() ? walk(join(C, n)).map((r) => `${n}/${r}`) : [n]; })];
 
 	// 3. What runs by itself stops first: only jobs whose program is one of our files.
 	if (MAC) for (const n of names(jobsDir)) {
@@ -225,7 +227,7 @@ export async function out({ dry = false } = {}) {
 		else { aside('CLAUDE.md'); back('CLAUDE.md'); }
 	}
 	const tops = new Set([...files, ...loose(), ...LAST].filter((f) => f.includes('/')).map((f) => f.split('/')[0]));
-	const sweep = () => { for (const r of loose()) if (was && r in was.files) back(r); else drop(join(C, r)); };
+	const sweep = () => { for (const r of loose()) { if (was && r in was.files) { back(r); continue; } if (!was && OUR_PLACES.includes(r.split('/')[0])) aside(r); drop(join(C, r)); } }; // without a list nobody knows whose such a place was: a copy stays
 	sweep();
 	// links to our files, which the rules put where commands are found
 	const bin = join(H, '.local/bin');
