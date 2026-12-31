@@ -235,7 +235,22 @@ function Step-login {
   if (Test-SignedIn) { return }
   Say-App 'ask' 'claude'
   Set-Browser
-  $null | & claude auth login --claudeai | Out-Host
+  if ($Step) { $null | & claude auth login --claudeai | Out-Host }
+  else {
+    # After Decline, Claude tells the waiting computer nothing. So the person can always open the page again from here.
+    do {
+      Write-Host "  Pressed Decline, or closed the page? Press Enter here: the page opens again."
+      $i = New-Object System.Diagnostics.ProcessStartInfo (Get-Command claude).Source, 'auth login --claudeai'
+      $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
+      $again = $false; $c = [System.Diagnostics.Process]::Start($i); $c.StandardInput.Close(); $null = $c.StandardOutput.ReadToEndAsync()
+      try {
+        while (-not $c.HasExited -and -not $again) {
+          Start-Sleep -Milliseconds 200
+          while ([Console]::KeyAvailable) { if ([Console]::ReadKey($true).Key -eq 'Enter') { $again = $true } }
+        }
+      } finally { if (-not $c.HasExited) { $c.Kill(); $c.WaitForExit() } }   # Ctrl-C too: no sign-in is left waiting
+    } while ($again)
+  }
   if (-not (Test-SignedIn)) { Stop-Step 'cancelled' 'not signed in to Claude' }
 }
 # The one exchange that signs this computer in to wikiTaTa: the seat token (DPAPI, this Windows user only) and the device.
