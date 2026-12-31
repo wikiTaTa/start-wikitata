@@ -1,7 +1,7 @@
 // node --test take-out.test.mjs : wt-take-out.mjs in a made-up home. A made-up user and job name: this computer's own keychain and jobs are never asked.
 import { test } from 'node:test'; import assert from 'node:assert/strict'; import { spawn, spawnSync } from 'node:child_process'; import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { dirname, join, relative } from 'node:path';
-import { settingsWithoutUs, shellWithoutUs } from './wt-take-out.mjs';
+import { settingsWithoutUs, shellWithoutUs, sshWithoutUs } from './wt-take-out.mjs';
 const SCRIPT = new URL('./wt-take-out.mjs', import.meta.url).pathname, sha = (t) => createHash('sha256').update(t).digest('hex');
 const put = (h, f, t) => { mkdirSync(dirname(join(h, f)), { recursive: true }); writeFileSync(join(h, f), t); };
 const all = (h, d = h, o = {}) => { for (const n of readdirSync(d, { withFileTypes: true })) { const p = join(d, n.name); if (n.isDirectory()) { o[relative(h, p) + '/'] = ''; all(h, p, o); } else o[relative(h, p)] = readFileSync(p, 'utf8'); } return o; };
@@ -10,7 +10,7 @@ const home = (own) => { const h = mkdtempSync(join(tmpdir(), 'wt-out-')); mkdirS
 const HOOK = (h, f) => ({ type: 'command', command: `"/usr/local/bin/node" ${h}/.claude/hooks/${f}` });
 /** What the set-up puts in, as the real one does it. */
 function rules(h, { hashes = true, half = false } = {}) {
-	const files = { 'hooks/guard.mjs': 'guard', 'hooks/lib/x.mjs': "mkdir('.claude/state/seen'); touch('.claude/state/seen-' + id)", 'skills/wt-lanes/SKILL.md': 'lanes', 'bin/count': 'c' };
+	const files = { 'hooks/guard.mjs': 'guard', 'hooks/lib/x.mjs': "mkdir('.claude/state/seen'); touch('.claude/state/seen-' + id); touch('.claude/state/turn-seen-' + id)", 'skills/wt-lanes/SKILL.md': 'lanes', 'bin/count': 'c' };
 	for (const [f, t] of Object.entries(files)) put(h, `.claude/${f}`, t);
 	put(h, '.claude/hooks/.cacp-user', 'ada'); put(h, '.claude/bootstrap/wt-golden-bootstrap.mjs', 'boot'); put(h, '.claude/.device-id', 'd1'); put(h, '.claude/wikitata_env.sh', 'export WT_USER=ada'); put(h, '.wt-connect-backups/20261230-230345/z', 'z'); put(h, 'wt-connect-20261230-230345.log', 'log');
 	const zsh = join(h, '.zshrc'), e = `${h}/.claude/wikitata_env.sh`; writeFileSync(zsh, `${existsSync(zsh) ? readFileSync(zsh, 'utf8') : ''}\n[ -f "${e}" ] && source "${e}"\n`);
@@ -21,7 +21,7 @@ function rules(h, { hashes = true, half = false } = {}) {
 	s.env = { ...s.env, WT_ONE: '1' }; s._wtCoreEnvKeys = ['WT_ONE']; s.permissions = { ...s.permissions, allow: [...(s.permissions?.allow ?? []), 'Bash(ls:*)'] }; s._wtCorePermissions = { allow: ['Bash(ls:*)'] };
 	writeFileSync(sp, JSON.stringify(s, null, 2)); put(h, '.claude/CLAUDE.md', 'wikiTaTa rules');
 	const git = (...a) => spawnSync('git', ['config', '--global', ...a], { env: { HOME: h, PATH: '/usr/bin:/bin' }, encoding: 'utf8' }), prev = git('--get', 'commit.gpgsign').stdout.trim() || null; git('gpg.format', 'ssh'); git('commit.gpgsign', 'true');
-	put(h, 'Library/LaunchAgents/com.wikitata.wttest-nobody.plist', `<string>${h}/.claude/bin/count</string>`); put(h, '.wikitata/journal/state.json', '{"writes_waiting":0}'); put(h, '.claude/state/seen', '1'); put(h, '.claude/state/seen-12345678-1234-1234-1234-123456789abc', '1');
+	put(h, 'Library/LaunchAgents/com.wikitata.wttest-nobody.plist', `<string>${h}/.claude/bin/count</string>`); put(h, '.wikitata/journal/state.json', '{"writes_waiting":0}'); put(h, '.claude/state/seen', '1'); put(h, '.claude/state/seen.tmp', '1'); put(h, '.claude/state/turn-seen-verify-myb4ihl0', '1'); put(h, '.claude/state/turn-seen-verify.json', '1'); put(h, '.claude/state/seen-12345678-1234-1234-1234-123456789abc', '1');
 	put(h, '.claude/state/golden-installed.json', JSON.stringify({ files: Object.keys(files), ...(hashes ? { file_sha256: Object.fromEntries(Object.entries(files).map(([f, t]) => [f, sha(t)])) } : {}), applied_at: new Date().toISOString(), claude_md: { sha256: sha('wikiTaTa rules') }, managed_git_config: { 'gpg.format': { value: 'ssh', previous: null }, 'commit.gpgsign': { value: 'true', previous: prev } } }));
 }
 const OWN = (h) => ({ '.claude/settings.json': '{ "model": "opus",\n  "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "say done" } ] } ] }, "permissions": { "allow": ["Bash(git status)"] }, "env": { "MY": "1" } }\n', '.claude/CLAUDE.md': 'my own rules\n', '.claude/hooks/guard.mjs': 'my own guard', '.claude/hooks/mine.sh': 'mine', '.claude/skills/mine/SKILL.md': 'mine', '.gitconfig': '[user]\n\tname = Ada\n[commit]\n\tgpgsign = false\n', '.zshrc': 'alias ll="ls -l"\n', '.wikitata/notes.txt': 'was here' });
@@ -86,7 +86,7 @@ test('the server hears it once, when the parts are out and the sign-in and the r
 	const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(readFileSync(join(h, 'told'), 'utf8'), '["wt_setup_parts_taken_out","d1",false,true]\n'); const now = all(h); delete now.told; delete now['.local/share/wikitata/']; assert.deepEqual(now, was);
 });
 test('what our code does not name in ~/.claude/state and in the hooks folder stays, with and without a list', () => {
-	for (const list of [true, false]) { const h = home(); if (list) go(h, 'before'); rules(h); put(h, '.claude/state/my-notes.txt', 'mine'); put(h, '.claude/hooks/mine.log', 'mine'); put(h, '.claude/bootstrap/mine.txt', 'mine'); const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); const n = all(h); for (const f of ['state/my-notes.txt', 'hooks/mine.log', 'bootstrap/mine.txt']) assert.equal(n[`.claude/${f}`], 'mine', `${f} ${list}`); assert.ok(!('.claude/state/seen' in n)); }
+	for (const list of [true, false]) { const h = home(); if (list) go(h, 'before'); rules(h); for (const f of ['my-notes.txt', 'seen-films.txt', 'turn-lists.txt']) put(h, `.claude/state/${f}`, 'mine'); put(h, '.claude/hooks/mine.log', 'mine'); put(h, '.claude/bootstrap/mine.txt', 'mine'); const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); const n = all(h); for (const f of ['state/my-notes.txt', 'state/seen-films.txt', 'state/turn-lists.txt', 'hooks/mine.log', 'bootstrap/mine.txt']) assert.equal(n[`.claude/${f}`], 'mine', `${f} ${list}`); assert.ok(!('.claude/state/seen' in n)); }
 });
 test('an older computer without the list: only what the record names goes, each with a copy', () => {
 	const h = home(OWN()); rules(h); put(h, '.claude/state/other', 'x'); const r = go(h, 'out'); assert.equal(r.status, 0, r.stdout + r.stderr); const n = all(h), copies = /wt:copies=(.*)/.exec(r.stdout)[1];
@@ -94,4 +94,19 @@ test('an older computer without the list: only what the record names goes, each 
 });
 test('rules that were here before the list: the list says so, and they count as an older computer', () => { const h = home(); rules(h); const r = go(h, 'before'); assert.match(r.stderr, /here already/); assert.equal(JSON.parse(readFileSync(join(h, '.local/share/wikitata/before/list.json'), 'utf8')).had, true); });
 test('the list is written once and only the person can read it', () => { const h = home(OWN()); go(h, 'before'); const f = join(h, '.local/share/wikitata/before/list.json'), a = readFileSync(f, 'utf8'); rules(h); go(h, 'before'); assert.equal(readFileSync(f, 'utf8'), a); assert.equal(statSync(f).mode & 0o077, 0); assert.equal(statSync(dirname(f)).mode & 0o077, 0); });
+test('git folders that fetch through one of our files get their earlier address back, others are left alone', () => {
+	const h = home(), git = (d, ...a) => spawnSync('git', ['config', '--file', join(h, 'git', d, '.git/config'), ...a], { env: { HOME: h, PATH: '/usr/bin:/bin' }, encoding: 'utf8' }).stdout.trim();
+	for (const [d, u] of [['ours', 'git@github-read:acme/app.git'], ['moved', 'git@github-read:acme/app.git'], ['other', 'git@example.com:me/x.git']]) { mkdirSync(join(h, 'git', d, '.git'), { recursive: true }); git(d, 'remote.origin.url', u); }
+	const was = readFileSync(join(h, 'git/ours/.git/config'), 'utf8'), other = readFileSync(join(h, 'git/other/.git/config'), 'utf8'); go(h, 'before'); rules(h);
+	for (const d of ['ours', 'moved']) for (const [k, v] of [['wt.previousOriginUrl', 'git@github-read:acme/app.git'], ['core.sshCommand', `"${h}/.claude/hooks/lib/wt-git-ssh" github-read`], ['ssh.variant', 'ssh'], ['remote.origin.url', 'git@github.com:acme/app.git']]) git(d, k, v);
+	git('moved', 'remote.origin.url', 'git@github.com:me/fork.git'); assert.equal(go(h, 'out').status, 0);
+	assert.equal(git('ours', '--get', 'remote.origin.url'), 'git@github-read:acme/app.git'); assert.equal(git('ours', '--get', 'core.sshCommand'), ''); assert.equal(readFileSync(join(h, 'git/ours/.git/config'), 'utf8').replace(/^\[core\]\n/m, ''), was);
+	assert.equal(git('moved', '--get', 'remote.origin.url'), 'git@github.com:me/fork.git'); assert.equal(git('moved', '--get', 'core.sshCommand'), ''); assert.equal(readFileSync(join(h, 'git/other/.git/config'), 'utf8'), other);
+});
+test('a shell file and an ssh file that are only there because of the rules go; what the person has in them stays', () => {
+	const line = '\n# wikiTaTa golden: user commands (x) on PATH\nexport PATH="$HOME/.local/bin:$PATH"\n', block = '# >>> wikiTaTa golden: seat ssh hosts >>>\nInclude /x\n# <<< wikiTaTa golden <<<\n\n';
+	const a = home(); go(a, 'before'); rules(a); writeFileSync(join(a, '.zprofile'), line); put(a, '.ssh/config', block); assert.equal(go(a, 'out').status, 0); assert.ok(!existsSync(join(a, '.zprofile')) && !existsSync(join(a, '.ssh/config')));
+	const b = home({ '.zprofile': 'mine\n', '.ssh/config': 'Host me\n  User ada\n' }); go(b, 'before'); rules(b); writeFileSync(join(b, '.zprofile'), 'mine\n' + line); writeFileSync(join(b, '.ssh/config'), block + 'Host me\n  User ada\n'); assert.equal(go(b, 'out').status, 0);
+	assert.equal(readFileSync(join(b, '.zprofile'), 'utf8'), 'mine\n'); assert.equal(readFileSync(join(b, '.ssh/config'), 'utf8'), 'Host me\n  User ada\n'); assert.equal(sshWithoutUs('Host x\n'), 'Host x\n');
+});
 test('pure parts', () => { assert.deepEqual(settingsWithoutUs({ env: { WT_GUARD_ENFORCE: '1', MY: '2' } }, () => false), { env: { MY: '2' } }); assert.deepEqual(settingsWithoutUs({ hooks: { Stop: [{ matcher: 'x', hooks: [] }] }, a: 1 }, () => true), { hooks: { Stop: [{ matcher: 'x', hooks: [] }] }, a: 1 }); assert.equal(shellWithoutUs('a\n\n[ -f "/h/.claude/wikitata_env.sh" ] && source "/h/.claude/wikitata_env.sh"\n'), 'a\n'); });

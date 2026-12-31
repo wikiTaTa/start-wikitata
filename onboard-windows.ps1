@@ -336,8 +336,9 @@ function Step-remove {
   if ((& $has 'rules') -or (Test-Path (Join-Path $WtHome 'before'))) {
     $out = Join-Path $WtHome 'take-out.mjs'
     # the newest one; without a connection the one from the set-up
-    try { Invoke-WebRequest "$WtBase/wt-take-out.mjs" -OutFile "$out.new" -UseBasicParsing -TimeoutSec 20; & node --check "$out.new"; if ($LASTEXITCODE -eq 0) { Move-Item "$out.new" $out -Force } } catch { }
-    Remove-Item "$out.new" -Force -ErrorAction SilentlyContinue
+    $new = Join-Path $WtHome 'take-out-new.mjs'   # node --check wants the ending
+    try { Invoke-WebRequest "$WtBase/wt-take-out.mjs" -OutFile $new -UseBasicParsing -TimeoutSec 20; & node --check $new; if ($LASTEXITCODE -eq 0) { Move-Item $new $out -Force } } catch { }
+    Remove-Item $new -Force -ErrorAction SilentlyContinue
     if (-not (Test-Path $out)) { Stop-Step 'offline' 'wt-take-out.mjs' }
     $said = @(& node $out out); $rc = $LASTEXITCODE
     $val = { param($k) "$(@($said | Where-Object { $_ -like "wt:$k=*" } | Select-Object -Last 1) -replace "^wt:$k=", '')" }
