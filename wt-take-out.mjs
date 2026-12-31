@@ -91,6 +91,20 @@ export const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorte
 /** A shell start file without the lines wikiTaTa added. */
 export const shellWithoutUs = (t) => t.replace(/\n?\n\[ -f "[^"\n]*\/wikitata_env\.sh" \] && source "[^"\n]*\/wikitata_env\.sh"\n/g, '\n').replace(/^\n$/, '');
 
+/** Waits until no program of ours runs any more: a check that is just ending would write its folder anew after it went. After 8 seconds it is ended. */
+async function quiet(files) {
+	const list = () => {
+		const t = WIN ? run('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*.claude*' } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"]) : run('/bin/ps', ['-axww', '-o', 'pid=,command=', '-U', String(process.getuid())]);
+		return String(t.stdout ?? '').split('\n').map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter(Boolean).filter(([, pid, cmd]) => Number(pid) !== process.pid && [...slash(cmd).matchAll(/\/\.claude\/([^"'\s]+)/g)].some((m) => files.has(m[1]) && slash(cmd).includes(`${slash(C)}/${m[1]}`))).map(([, pid]) => Number(pid));
+	};
+	for (const [ms, sig] of [[8000, 'SIGTERM'], [2000, 'SIGKILL'], [1000, null]]) {
+		let left = list();
+		for (const end = Date.now() + ms; left.length && Date.now() < end; left = list()) await new Promise((r) => setTimeout(r, 250));
+		if (!left.length) return;
+		if (sig) for (const pid of left) try { process.kill(pid, sig); } catch { /* ended by itself */ }
+	}
+}
+
 // ── out ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 class Stop extends Error { constructor(why, detail) { super(detail); this.why = why; } }
 
@@ -116,6 +130,12 @@ export async function out({ dry = false } = {}) {
 		await seatRpc('wt_setup_parts_taken_out', { p_device: String(read(join(C, '.device-id')) ?? '').trim() }, { timeoutMs: 8000 });
 	} catch { /* an older server, or no sign-in left */ }
 
+	// Which files are ours.
+	const files = new Set(Array.isArray(g.files) ? g.files.map(slash) : []);
+	// A set-up that broke off before it wrote its record: what is new since the list, in the folders the rules use. It goes with a copy.
+	const broken = !!was && !files.size;
+	if (broken) for (const r of walk(C, (p) => CLAUDES.test(p))) if (RULES_DIRS.test(r) && !(r in was.files && was.files[r] === sha(readFileSync(join(C, r))))) files.add(r);
+
 	// 3. What runs by itself stops first: only jobs whose program is one of our files.
 	if (MAC) for (const n of names(jobsDir)) {
 		const p = join(jobsDir, n), t = String(read(p) ?? '');
@@ -125,12 +145,9 @@ export async function out({ dry = false } = {}) {
 	}
 	if (MAC && was && !was.jobsDir && existsSync(jobsDir) && !names(jobsDir).length && did(`remove ${jobsDir}`)) rmdirSync(jobsDir);
 	if (WIN) for (const j of WIN_JOBS) if (run('schtasks', ['/Query', '/TN', j]).status === 0 && did(`stop ${j}`)) { run('schtasks', ['/End', '/TN', j]); run('schtasks', ['/Delete', '/F', '/TN', j]); }
+	if (!dry) await quiet(files);
 
 	// 4. settings.json, so that no hook is asked for any more when its file goes.
-	const files = new Set(Array.isArray(g.files) ? g.files.map(slash) : []);
-	// A set-up that broke off before it wrote its record: what is new since the list, in the folders the rules use. It goes with a copy.
-	const broken = !!was && !files.size;
-	if (broken) for (const r of walk(C, (p) => CLAUDES.test(p))) if (RULES_DIRS.test(r) && !(r in was.files && was.files[r] === sha(readFileSync(join(C, r))))) files.add(r);
 	const ours = (cmd) => { const m = [...slash(cmd).matchAll(/\.claude\/([^"'\s]+)/g)].map((x) => x[1]); return m.some((r) => files.has(r) || r === 'bootstrap/wt-golden-bootstrap.mjs'); };
 	const sp = join(C, 'settings.json'), cfg = json(sp);
 	if (cfg) {

@@ -161,7 +161,7 @@ WT_PATH_MARK='# added by wikiTaTa: finds Claude Code'
 say_app()  { printf 'wt:%s=%s\n' "$1" "$2" >&3; }
 app_ok()   { say_app state ok; exit 0; }
 app_no()   { say_app why "$1"; say_app detail "${2:-}"; if [ "$1" = cancelled ]; then say_app state cancelled; exit 3; fi; say_app state failed; exit 1; }
-added()    { mkdir -p "$WT_ADDED"; [ -f "$WT_ADDED/$1" ] || date -u +%Y-%m-%dT%H:%M:%SZ > "$WT_ADDED/$1"; }
+added()    { mkdir -p "$WT_ADDED"; [ -f "$WT_ADDED/$1" ] || printf '%s\n' "${2:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" > "$WT_ADDED/$1"; }
 cpu()      { if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then echo arm64; else echo x64; fi; }
 apple_tools() { xcode-select -p >/dev/null 2>&1; }
 # Installed to the end, not only their folder: git and python3 start. Called by their full path, because /usr/bin/git opens Apple's window.
@@ -235,7 +235,8 @@ app_step() {
         claude_ok || app_no unknown "claude does not start"
       fi
       if ! env -i HOME="$HOME" USER="$USER" TERM=dumb /bin/zsh -lic 'command -v claude' </dev/null 2>/dev/null | grep -q /claude; then
-        printf '\nexport PATH="$HOME/.local/bin:$PATH" %s\n' "$WT_PATH_MARK" >> "$HOME/.zshrc" && added path
+        [ -e "$HOME/.zshrc" ] && c=kept || c=new
+        printf '\nexport PATH="$HOME/.local/bin:$PATH" %s\n' "$WT_PATH_MARK" >> "$HOME/.zshrc" && added path "$c"
       fi
       say_app claude "$(claude --version | cut -d' ' -f1)"
       app_ok ;;
@@ -289,7 +290,14 @@ app_step() {
         while IFS= read -r c; do case "$c" in wt:kept=*|wt:copies=*) printf '%s\n' "$c" >&3 ;; esac; done <<<"$i"
         rm -f "$WT_HOME/take-out.mjs"
       fi
-      if [ -f "$WT_ADDED/path" ]; then sed -i '' "\|$WT_PATH_MARK\$|d" "$HOME/.zshrc" && rm "$WT_ADDED/path"; fi
+      if [ -f "$WT_ADDED/path" ]; then
+        # our line and the empty line we put before it; a file that is only there because of us goes too
+        if [ -f "$HOME/.zshrc" ]; then
+          awk -v m="$WT_PATH_MARK" '{ if (index($0, m)) { held = 0; next } if (held) print ""; held = ($0 == ""); if (!held) print } END { if (held) print "" }' "$HOME/.zshrc" > "$t/zshrc" && cat "$t/zshrc" > "$HOME/.zshrc" || app_no space ".zshrc"
+          if [ "$(cat "$WT_ADDED/path")" = new ] && [ ! -s "$HOME/.zshrc" ]; then rm "$HOME/.zshrc"; fi
+        fi
+        rm "$WT_ADDED/path"
+      fi
       if [ -f "$WT_ADDED/claude" ]; then rm -rf "$WT_BIN/claude" "$HOME/.local/share/claude" && rm "$WT_ADDED/claude"; fi
       if [ -f "$WT_ADDED/jq" ]; then rm -f "$WT_BIN/jq" "$WT_ADDED/jq"; fi
       if [ -f "$WT_ADDED/node" ]; then rm -rf "$WT_HOME/node" "$WT_BIN/node" && rm "$WT_ADDED/node"; fi
