@@ -123,7 +123,7 @@ function lookFirst(was, g) {
 	if (existsSync(sp) && !json(sp)) stop('unknown', 'settings.json cannot be read');
 	if (existsSync(LIST) && !json(LIST)) stop('unknown', 'the list of what was here before cannot be read');
 	if (existsSync(record) && !json(record)) stop('unknown', 'the record of the rules cannot be read');
-	for (const [name, all] of was ? [['claude', was.files], ['home', was.shared]] : []) for (const [f, h] of Object.entries(all)) { const b = read(join(B, name, f)); if (h && b && sha(b) !== h) stop('changed', `the copy of ${f} is not whole`); }
+	for (const [name, all] of was ? [['claude', was.files], ['home', was.shared]] : []) for (const [f, h] of Object.entries(all)) { const b = read(join(B, name, f)); if (h && b && sha(b) !== h) stop('unknown', `the copy of ${f} is not whole`); }
 	// room for the copies, and the right to write where something changes
 	const J = join(H, '.wikitata/journal'), size = (root, skip) => walk(root, skip).reduce((n, r) => n + lstatSync(join(root, r)).size, 0);
 	mkdirSync(HOME_DIR, { recursive: true });

@@ -71,7 +71,7 @@ for (const [name, why, breakIt] of [
 	['settings.json cannot be read', 'unknown', (h) => put(h, '.claude/settings.json', '{ broken')],
 	['the record cannot be read', 'unknown', (h) => put(h, '.claude/state/golden-installed.json', '{ broken')],
 	['the list cannot be read', 'unknown', (h) => put(h, '.local/share/wikitata/before/list.json', '{ broken')],
-	['an earlier copy is not whole', 'changed', (h) => put(h, '.local/share/wikitata/before/claude/CLAUDE.md', 'half')],
+	['an earlier copy is not whole', 'unknown', (h) => put(h, '.local/share/wikitata/before/claude/CLAUDE.md', 'half')],
 	['a folder cannot be written', 'permission', (h) => chmodSync(join(h, '.claude/skills/wt-lanes'), 0o500)],
 	['the shell file cannot be written', 'permission', (h) => chmodSync(join(h, '.zshrc'), 0o400)],
 ]) test(`it cannot go through to the end (${name}): it stops before the first change, and the server hears nothing`, () => {
