@@ -221,7 +221,7 @@ app_step() {
           pgrep -f 'Install Command Line Developer Tools.app' >/dev/null || { sleep 3; apple_ready || app_no cancelled "Apple's window was closed"; }
           sleep 2
         done
-        sleep 2; pkill -f 'Install Command Line Developer Tools.app'   # only "The software was installed" is left in it
+        sleep 2; pkill -9 -f 'Install Command Line Developer Tools.app'   # only "The software was installed" is left in it
         added apple-tools
       fi
       app_ok ;;

@@ -220,10 +220,21 @@ function Step-claude {
   }
   Say-App 'claude' "$(Invoke-Native { claude --version })".Split(' ')[0]
 }
+# Claude Code on Windows says "Opening browser" and starts nothing (2.1.358, Dec 30 2026), so it is told which program that is: the person's own
+# default browser. Not explorer.exe: it cuts an address after 259 characters, and this one has 500.
+function Set-Browser {
+  if ($env:BROWSER) { return }
+  $id = (Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice' -ErrorAction SilentlyContinue).ProgId
+  $run = "$((Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\$id\shell\open\command" -ErrorAction SilentlyContinue).'(default)')"
+  $exe = if ($id -and $run -match '^\s*"([^"]+\.exe)"|^\s*(\S+\.exe)') { "$($Matches[1])$($Matches[2])" }
+  if (-not $exe -or -not (Test-Path $exe)) { $exe = "$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe' -ErrorAction SilentlyContinue).'(default)')" }
+  if ($exe -and (Test-Path $exe)) { $env:BROWSER = $exe }
+}
 function Step-login {
   if (-not (Test-ClaudeOk)) { Stop-Step 'unknown' 'no claude' }
   if (Test-SignedIn) { return }
   Say-App 'ask' 'claude'
+  Set-Browser
   $null | & claude auth login --claudeai | Out-Host
   if (-not (Test-SignedIn)) { Stop-Step 'cancelled' 'not signed in to Claude' }
 }
@@ -277,6 +288,7 @@ function Step-connect {
   }
   if ((Invoke-Native { claude mcp list } | Out-String) -notmatch 'https://mcp\.wikitata\.com/mcp.*Connected') {
     Say-App 'ask' 'wikitata'
+    Set-Browser
     $null | & claude mcp login wikitata | Out-Host
     if ($LASTEXITCODE -ne 0) { Stop-Step 'cancelled' 'wikiTaTa sign-in for Claude Code' }
   }
